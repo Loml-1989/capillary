@@ -20,7 +20,7 @@ The engine is Blood, apart from JavaScript itself: that is [QuickJS](https://git
 
 ## Use it
 
-You need Linux, clang and [Blood](https://github.com/anomalyco/blood); it fetches the version this project wants (0.0.26). The window needs a Wayland desktop. Everything else works without one.
+You need Linux, clang 19 or newer and [Blood](https://github.com/anomalyco/blood); it fetches the version this project wants (0.0.26). The window needs a Wayland desktop. Everything else works without one.
 
     git clone https://github.com/Loml-1989/capillary
     cd capillary

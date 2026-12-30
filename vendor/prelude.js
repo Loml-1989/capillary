@@ -11,7 +11,9 @@ const guard = (f, self, ...a) => { try { return f.apply(self, a); } catch (e) { 
 
 // ---- events ----
 class Event {
-  constructor(type, o) { o = o || {}; this.type = S(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed; this.defaultPrevented = false; this.target = null; this.currentTarget = null; this.eventPhase = 0; this.timeStamp = performance.now(); this.isTrusted = false; hide(this, '_s', 0); }
+  constructor(type, o) { o = o || {}; this.type = S(type); this.bubbles = !!o.bubbles; this.cancelable = !!o.cancelable; this.composed = !!o.composed; this.defaultPrevented = false; this.target = null; this.eventPhase = 0; this.timeStamp = performance.now(); this.isTrusted = false; hide(this, '_s', 0); hide(this, '_c', null); }
+  // Pages put their own getter over this one and later go back to it, so it can't be a plain value.
+  get currentTarget() { return this._c; }
   preventDefault() { if (this.cancelable && !this._p) this.defaultPrevented = true; }
   stopPropagation() { this._s |= 1; }
   stopImmediatePropagation() { this._s |= 3; }
@@ -75,7 +77,7 @@ class EventTarget {
 }
 G.EventTarget = EventTarget;
 function run1(t, e, phase) {
-  e.currentTarget = t; e.eventPhase = phase;
+  e._c = t; e.eventPhase = phase;
   const m = listeners.get(t), l = m && m.get(e.type);
   if (l) for (const x of l) {
     if (x.gone || (phase === 1 && !x.capture) || (phase === 3 && x.capture)) continue;
@@ -105,7 +107,7 @@ function fire(t, e) {
   for (let i = path.length - 1; i > 0 && !(e._s & 1); i--) run(path[i], e, 1);
   if (!(e._s & 1)) run(t, e, 2);
   if (e.bubbles) for (let i = 1; i < path.length && !(e._s & 1); i++) run(path[i], e, 3);
-  e.eventPhase = 0; e.currentTarget = null;
+  e.eventPhase = 0; e._c = null;
   return !e.defaultPrevented;
 }
 const onevents = (o, names) => { for (const n of names.split(' ')) Object.defineProperty(o, 'on' + n, { get() { return handler(this === undefined ? G : this, 'on' + n); }, set(f) { const t = this === undefined ? G : this; (t._on || hide(t, '_on', {})._on)['on' + n] = typeof f === 'function' ? f : null; }, configurable: true, enumerable: true }); };

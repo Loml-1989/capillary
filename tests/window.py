@@ -11,6 +11,10 @@ let n=0;b.onclick=e=>{b.textContent='Count '+ ++n+(e.isTrusted?' trusted':'')};d
 "/slow": "<title>Slow page</title><p>slow but here",
 "/redraws": """<title>Redraws</title><form action=/got><input name=a id=a><button>Send</button></form><p id=p></p>
 <script>let v="";a.onfocus=()=>a.value=v;a.oninput=()=>{v=a.value;p.textContent="kept "+v}</script>""",
+"/delegated": """<title>Delegated</title><form action=/got><label><input type=checkbox name=c id=c>Save by itself</label></form><p id=p></p>
+<script>const own=Object.getOwnPropertyDescriptor(Event.prototype,"currentTarget"),put=(e,get)=>{if(own)Object.defineProperty(e,"currentTarget",{configurable:true,enumerable:true,get})};
+document.addEventListener("change",e=>{const f=e.target.closest("form");put(e,()=>f);p.append(e.currentTarget===f?"form ":"wrong ");put(e,own&&own.get);p.append(e.currentTarget===document?"document ":"wrong ")});
+addEventListener("change",e=>p.append(e.currentTarget===window?"window":"wrong"))</script>""",
 "/form": """<title>Form</title><form action=/got><input name=a id=a value=old><input type=password name=p><select name=s id=s><option>Red<option>Blue</select><input type=date name=d>
 <label><input type=checkbox name=c style=display:none>Agree</label><div contenteditable id=e>edit me</div><button>Send</button></form><p id=log></p>
 <script>a.oninput=()=>log.append('i');s.onchange=()=>log.append('s:'+s.value)</script>""",
@@ -74,6 +78,11 @@ def redraws(a):
     has(a.do("fill", n=number(t, "text a"), text="one"), "a = one", "kept one")
     has(a.do("fill", n=number(t, "text a"), text="two", enter=True), "got /got?a=two")
 
+def delegated(a):
+    """Many sites listen on the document and say themselves which element an event is for."""
+    a.do("open", url=root + "/delegated"); a.do("look"); t = a.do("read", **{"from": 0})
+    has(a.do("click", n=number(t, "checkbox c")), "form document window")
+
 def sights(a):
     a.do("open", url=root + "/two"); a.do("look")
     t = a.do("open", url=root + "/cover"); has(a.do("click", n=number(t, "button Under")), "ERROR something covers it")
@@ -116,7 +125,7 @@ def check(test, flags):
     try: assert a.p.wait(12) == 0
     except BaseException as e: failed.append(test); print(f"FAILED to end {test.__name__}: {e!r}"); a.p.kill()
 
-jobs = [(pages, ["--local"]), (forms, ["--local"]), (sights, ["--local"]), (redraws, ["--local"]), (by_itself, ["--local"]), (shut, []), (killed, ["--local"])]
+jobs = [(pages, ["--local"]), (forms, ["--local"]), (sights, ["--local"]), (redraws, ["--local"]), (delegated, ["--local"]), (by_itself, ["--local"]), (shut, []), (killed, ["--local"])]
 jobs = [j for j in jobs if not sys.argv[1:] or j[0].__name__ in sys.argv[1:]]
 lock = threading.Lock()
 def work():
@@ -125,7 +134,7 @@ def work():
             if not jobs: return
             job = jobs.pop(0)
         check(*job)
-threads = [threading.Thread(target=work) for _ in range(7)]
+threads = [threading.Thread(target=work) for _ in range(8)]
 for t in threads: t.start()
 for t in threads: t.join()
 sys.exit(1 if failed else 0)
