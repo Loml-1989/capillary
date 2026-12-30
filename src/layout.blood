@@ -1,0 +1,1998 @@
+/// Where everything goes. First comes a tree of boxes, then each box gets its size and its place within
+/// its parent. Text is not copied: a line holds pieces that point into the words of the page.
+namespace capillary
+
+@derive(Copy, Eq)
+pub enum Inside { Block, Lines, Flex, Grid, Table, Rows, Replaced, Inline, Text, Break }
+
+@derive(Copy)
+pub struct Box {
+    pub node: u32,
+    pub style: u32,
+    pub inside: Inside,
+    pub parent: u32 = 0,
+    pub first: u32 = 0,
+    pub last: u32 = 0,
+    pub next: u32 = 0,
+    /// 0 stands by itself, 1 stands in a line, 2 is part of the text.
+    pub level: u8 = 0,
+    /// Placed by its own rules, apart from the others.
+    pub out: bool = false,
+    /// Which made-up element it is: 1 before, 2 after, 3 one that wraps others.
+    pub made: u8 = 0,
+    leaks: bool = false,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    /// Its place on the page.
+    pub ax: f32 = 0.0,
+    pub ay: f32 = 0.0,
+    /// How wide the place it stands in is, for percentages.
+    pub around: f32 = 0.0,
+    /// Margins of what it holds that stick out at the top and bottom.
+    up: f32 = 0.0,
+    down: f32 = 0.0,
+    /// The line that the letters stand on, from the top. Below zero there is none.
+    pub base: f32 = -1.0,
+    pub pieces: u32 = 0,
+    pub pieces_end: u32 = 0,
+    least: f32 = -1.0,
+    most: f32 = -1.0,
+    key: u64 = 0,
+}
+
+/// A piece of a line: letters `from` to `to` of a text, or with `to` 0 the part of an element.
+@derive(Copy)
+pub struct Piece { pub of: u32, pub from: u32, pub to: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub dots: bool = false }
+
+@derive(Copy)
+priv struct Measured { w: f32, h: f32, up: f32, down: f32, base: f32 }
+
+@derive(Copy)
+priv struct Floating { left: bool, x0: f32, x1: f32, y0: f32, y1: f32 }
+
+@derive(Copy)
+pub struct Edges { pub margin: [f32; 4], pub border: [f32; 4], pub padding: [f32; 4] }
+pub fn Edges.across(e: Edges) -> f32 { e.border[1] + e.border[3] + e.padding[1] + e.padding[3] }
+pub fn Edges.along(e: Edges) -> f32 { e.border[0] + e.border[2] + e.padding[0] + e.padding[2] }
+
+/// An open page: its tree, how that looks, and where it stands.
+pub linear struct Site {
+    pub dom: Dom,
+    pub sheet: Sheet,
+    pub styles: Styles,
+    pub fonts: Fonts,
+    pub boxes: Vec<Box>,
+    pub pieces: Vec<Piece>,
+    /// The box of each node, 0 if it has none.
+    pub box_of: Vec<u32>,
+    /// How many pixels of a node's picture make one on the page, where that isn't one.
+    pub densities: Map<u32, f32>,
+    pub assets: Vec<Asset>,
+    pub asset_ids: Map<str, u32>,
+    /// The picture each node shows, plus one.
+    pub pictures: Map<u32, u32>,
+    /// Goes up with every painting, to find pictures that nobody looks at any more.
+    pub paints: u64,
+    pub width: f32,
+    pub height: f32,
+    /// How many pixels of the screen one of the page takes.
+    pub scale: f32,
+    /// What to colour in the text of a node: from which byte to which, and how.
+    pub marks: Map<u32, Vec<(u32, u32, u32)>>,
+    /// How long the whole page is, and how far it is scrolled.
+    pub long: f32,
+    pub scroll: f32,
+    pub scroll_heights: Map<u32, f32>,
+    priv measured: Map<u64, Measured>,
+    priv floats: Vec<Floating>,
+    priv float_x: f32,
+    priv float_y: f32,
+    priv anonymous: Map<u32, u32>,
+}
+
+pub fn Site.new(move fonts: Fonts, width: f32, height: f32) -> Site {
+    Site {
+        dom: Dom.new(), sheet: Sheet {}, styles: Styles {}, fonts: move fonts, boxes: [], pieces: [], box_of: [], densities: Map.new<u32, f32>(), assets: [], asset_ids: Map.new<str, u32>(), pictures: Map.new<u32, u32>(), paints: 0, width, height, long: 0.0, scroll: 0.0,
+        scale: 1.0, marks: Map.new<u32, Vec<(u32, u32, u32)>>(), scroll_heights: Map.new<u32, f32>(), measured: Map.new<u64, Measured>(), floats: [], float_x: 0.0, float_y: 0.0, anonymous: Map.new<u32, u32>(),
+    }
+}
+pub fn Site.close(move p: Site) { let Site { fonts, .. } = move p; fonts.close() }
+
+pub fn Site.style_of(p: Site, b: u32) -> view Style { p.styles.list[p.boxes[b.to_u64()].style.to_u64()] }
+
+priv fn is_set(v: f32) -> bool { v == v }
+const NAN: f32 = std.f32.NAN
+
+// ---- the tree of boxes ----
+
+priv fn Site.add_box(mut p: Site, b: Box) -> u32 { p.boxes.push(b); (p.boxes.len() - 1).to_u32() }
+
+priv fn Site.hang(mut p: Site, parent: u32, kid: u32) {
+    p.boxes[kid.to_u64()].parent = parent
+    p.boxes[kid.to_u64()].next = 0
+    let last = p.boxes[parent.to_u64()].last
+    if last == 0 { p.boxes[parent.to_u64()].first = kid } else { p.boxes[last.to_u64()].next = kid }
+    p.boxes[parent.to_u64()].last = kid
+}
+
+/// The style of a box that is only there to hold others.
+priv fn Site.plain_style(mut p: Site, of: u32) -> u32 {
+    if p.anonymous.lookup(of) is .Some(s) { return s }
+    let t = inherited(p.styles.list[of.to_u64()])
+    t.display = .Block
+    let s = p.styles.keep(t)
+    p.anonymous.insert(of, s)
+    s
+}
+
+priv fn is_replaced(name: str) -> bool { match name { "img" | "svg" | "video" | "canvas" | "iframe" | "input" | "textarea" | "select" | "embed" | "object" | "audio" | "progress" | "meter" => true, _ => false } }
+
+priv fn Site.build(mut p: Site) {
+    p.boxes = [Box { node: 0, style: 0, inside: .Block }]
+    p.pieces = []
+    p.box_of = Vec.filled<u32>(p.dom.nodes.len(), 0)
+    p.anonymous = Map.new<u32, u32>()
+    p.measured = Map.new<u64, Measured>()
+    p.scroll_heights = Map.new<u32, f32>()
+    let top = p.add_box(Box { node: ROOT, style: 1, inside: .Block })
+    p.build_kids(ROOT, top)
+    p.settle(top)
+}
+
+priv fn Site.build_kids(mut p: Site, n: u32, into: u32) {
+    if p.styles.before.lookup(n) is .Some(s) { p.build_made(n, s, into, 1) }
+    let c = p.dom.kid(n)
+    while c != 0 {
+        p.build_one(c, into)
+        c = p.dom.sibling(c)
+    }
+    if p.styles.after.lookup(n) is .Some(s) { p.build_made(n, s, into, 2) }
+}
+
+priv fn new_box(st: Style, node: u32, style: u32) -> Box {
+    let out = st.position == .Absolute || st.position == .Fixed
+    let (inside, level): (Inside, u8) = match st.display {
+        .Inline => (.Inline, 2), .InlineBlock => (.Block, 1), .InlineFlex => (.Flex, 1), .InlineGrid => (.Grid, 1), .InlineTable => (.Table, 1),
+        .Flex => (.Flex, 0), .Grid => (.Grid, 0), .Table => (.Table, 0), .Row | .RowGroup => (.Rows, 0), _ => (.Block, 0),
+    }
+    Box { node, style, inside, level, out }
+}
+
+/// The box of `::before` or `::after`, with its words.
+priv fn Site.build_made(mut p: Site, n: u32, style: u32, into: u32, which: u8) {
+    let st = p.styles.list[style.to_u64()]
+    let b = new_box(st, n, style)
+    b.made = which
+    if st.content == 0 { return }
+    let id = p.add_box(b)
+    p.hang(into, id)
+    let t = p.add_box(Box { node: n, style, inside: .Text, level: 2, made: which })
+    p.hang(id, t)
+    if b.level != 2 { p.settle(id) }
+}
+
+priv fn Site.build_one(mut p: Site, n: u32, into: u32) {
+    let kind = p.dom.nodes[n.to_u64()].kind
+    let style = p.styles.of[n.to_u64()]
+    if kind == TEXT {
+        let id = p.add_box(Box { node: n, style, inside: .Text, level: 2 })
+        p.box_of[n.to_u64()] = id
+        p.hang(into, id)
+        return
+    }
+    if kind != ELEMENT || style == 0 { return }
+    let st = p.styles.list[style.to_u64()]
+    if st.display == .None { return }
+    let br = p.dom.nodes[n.to_u64()].text == "br"
+    if br { let id = p.add_box(Box { node: n, style, inside: .Break, level: 2 }); p.box_of[n.to_u64()] = id; p.hang(into, id); return }
+    if st.display == .Contents { p.build_kids(n, into); return }
+    let b = new_box(st, n, style)
+    let replaced = is_replaced(p.dom.nodes[n.to_u64()].text)
+    if replaced { b.inside = .Replaced; if b.level == 2 { b.level = 1 } }
+    let id = p.add_box(b)
+    p.box_of[n.to_u64()] = id
+    p.hang(into, id)
+    if replaced { return }
+    p.build_kids(n, id)
+    if b.level != 2 { p.settle(id) } else if p.holds_block(id) { p.boxes[id.to_u64()].level = 0; p.settle(id) }
+}
+
+priv fn Site.is_float(p: Site, b: u32) -> bool { p.style_of(b).float != 0 && p.boxes[b.to_u64()].inside != .Text && !p.boxes[b.to_u64()].out }
+
+priv fn Site.holds_block(p: Site, b: u32) -> bool {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        if k.level == 0 && !k.out && !p.is_float(c) { return true }
+        c = k.next
+    }
+    false
+}
+
+/// Whether a box is nothing but the space between two tags.
+priv fn Site.is_blank(p: Site, b: u32) -> bool {
+    let k = p.boxes[b.to_u64()]
+    if k.inside != .Text || k.made != 0 || p.style_of(b).space == .Pre || p.style_of(b).space == .PreWrap { return false }
+    std.bytes.trim_ascii(p.dom.nodes[k.node.to_u64()].text).len() == 0
+}
+
+/// Decides how a finished box holds its children, and wraps loose text where others stand by themselves.
+priv fn Site.settle(mut p: Site, b: u32) {
+    let inside = p.boxes[b.to_u64()].inside
+    let boxed = inside == .Flex || inside == .Grid
+    if inside == .Replaced || inside == .Table || inside == .Rows || inside == .Text {
+        if inside == .Table || inside == .Rows { p.drop_blanks(b) }
+        return
+    }
+    if !boxed && !p.holds_block(b) { p.boxes[b.to_u64()].inside = .Lines; return }
+    if !boxed { p.boxes[b.to_u64()].inside = .Block }
+    let c = p.boxes[b.to_u64()].first
+    let style = p.boxes[b.to_u64()].style
+    p.boxes[b.to_u64()].first = 0
+    p.boxes[b.to_u64()].last = 0
+    let wrap = 0u32
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        let loose = if boxed { k.inside == .Text || k.inside == .Break } else { k.level != 0 || p.is_float(c) && wrap != 0 }
+        if loose && !k.out {
+            if wrap != 0 || !p.is_blank(c) {
+                if wrap == 0 {
+                    let s = p.plain_style(style)
+                    wrap = p.add_box(Box { node: p.boxes[b.to_u64()].node, style: s, inside: .Lines, made: 3 })
+                    p.hang(b, wrap)
+                }
+                p.hang(wrap, c)
+            }
+        } else if k.out && wrap != 0 { p.hang(wrap, c) } else {
+            wrap = 0
+            if boxed && k.level != 0 {
+                p.boxes[c.to_u64()].level = 0
+                if k.inside == .Inline { p.settle(c) }
+            }
+            p.hang(b, c)
+        }
+        c = k.next
+    }
+}
+
+priv fn Site.drop_blanks(mut p: Site, b: u32) {
+    let c = p.boxes[b.to_u64()].first
+    p.boxes[b.to_u64()].first = 0
+    p.boxes[b.to_u64()].last = 0
+    while c != 0 {
+        let next = p.boxes[c.to_u64()].next
+        if !p.is_blank(c) { if p.boxes[c.to_u64()].inside == .Inline { p.boxes[c.to_u64()].level = 0; p.settle(c) }; p.hang(b, c) }
+        c = next
+    }
+}
+
+// ---- sizes ----
+
+/// Margins, borders and padding in pixels. A margin that is `auto` is not a number.
+pub fn Site.edges(p: Site, b: u32, around: f32) -> Edges {
+    let st = p.style_of(b)
+    let e = Edges { margin: [0.0, 0.0, 0.0, 0.0], border: [0.0, 0.0, 0.0, 0.0], padding: [0.0, 0.0, 0.0, 0.0] }
+    for k in 0..4u64 {
+        e.margin[k] = p.styles.px(st.margin[k], around)
+        e.padding[k] = std.num.max(or_zero(p.styles.px(st.padding[k], around)), 0.0)
+        if st.border_on[k] { e.border[k] = st.border[k] }
+    }
+    e
+}
+
+/// The width that the style asks for, borders included, or NaN.
+priv fn Site.wanted(p: Site, st: Style, l: Len, base: f32, edges: f32) -> f32 {
+    let v = p.styles.px(l, base)
+    if v != v { return v }
+    if st.border_box { std.num.max(v, edges) } else { std.num.max(v, 0.0) + edges }
+}
+
+/// `v` within the least and greatest width or height that the style allows.
+priv fn Site.bounded(p: Site, st: Style, v: f32, wide: bool, base: f32, edges: f32) -> f32 {
+    let high = p.wanted(st, if wide { st.max_width } else { st.max_height }, base, edges)
+    let low = p.wanted(st, if wide { st.min_width } else { st.min_height }, base, edges)
+    let out = if high == high { std.num.min(v, high) } else { v }
+    if low == low { std.num.max(out, low) } else { out }
+}
+
+priv fn number_attr(d: Dom, n: u32, name: str) -> f32 { if d.attr(n, name) is .Some(v) { if v.ends_with("%") { return NAN }; number_and_unit(v.trim()).0 } else { NAN } }
+
+/// The size of a picture or field by itself: width and height, and the ratio between them or 0.
+priv fn Site.natural(mut p: Site, b: u32) -> (f32, f32, f32) needs { std.sys.Fs } {
+    let n = p.boxes[b.to_u64()].node
+    let st = p.styles.list[p.boxes[b.to_u64()].style.to_u64()]
+    let name = p.dom.nodes[n.to_u64()].text.clone()
+    let slot = slot_of(st.face, st.bold, st.italic)
+    let line = if st.line < 0.0 { 0.0 - st.line * st.size } else { st.line }
+    match name {
+        "input" => {
+            let kind = p.dom.attr_text(n, "type").ascii_lower_str()
+            match kind {
+                "submit" | "button" | "reset" => {
+                    let text = p.dom.value_of(n)
+                    if text.is_empty() { text = if kind == "submit" { "Submit" } else if kind == "reset" { "Reset" } else { "" } }
+                    return (p.fonts.width(slot, text, st.size, st.spacing), line, 0.0)
+                },
+                "checkbox" | "radio" => return (13.0, 13.0, 0.0),
+                "image" => {}, 
+                _ => { let size = number_attr(p.dom, n, "size"); return (if size == size { size * st.size * 0.6 } else { 160.0 }, line, 0.0) },
+            }
+        },
+        "textarea" => { let (c, r) = (number_attr(p.dom, n, "cols"), number_attr(p.dom, n, "rows")); return ((if c == c { c } else { 20.0 }) * st.size * 0.6, (if r == r { r } else { 2.0 }) * line, 0.0) },
+        "select" => {
+            let widest: f32 = 20.0
+            for o in p.dom.select(n, "option", false) catch { _ => [] } { let t = p.dom.words(o).trim(); widest = std.num.max(widest, p.fonts.width(slot, t, st.size, st.spacing)) }
+            return (std.num.min(widest, 500.0), line, 0.0)
+        },
+        "progress" | "meter" => return (160.0, 16.0, 0.0),
+        "audio" => return (300.0, 40.0, 0.0),
+        "iframe" => return (300.0, 150.0, 0.0),
+        _ => {},
+    }
+    let (w, h) = (number_attr(p.dom, n, "width"), number_attr(p.dom, n, "height"))
+    if p.pictures.lookup(n) is .Some(i) {
+        let a = p.assets[i.to_u64() - 1]
+        let wide = p.densities.lookup(n) ?? 1.0
+        if a.state == 2 && a.w > 0.0 && a.h > 0.0 { return if w == w && h == h { (w, h, a.w / a.h) } else if w == w { (w, w * a.h / a.w, a.w / a.h) } else if h == h { (h * a.w / a.h, h, a.w / a.h) } else { (a.w / wide, a.h / wide, a.w / a.h) } }
+    }
+    if name == "svg" {
+        let box = split_outside(p.dom.attr_text(n, "viewBox").replace(",", " "), ' ')
+        if box.len() == 4 {
+            let (bw, bh) = (or_zero(number_and_unit(box[2]).0), or_zero(number_and_unit(box[3]).0))
+            if bw > 0.0 && bh > 0.0 { return (if w == w { w } else if h == h { h * bw / bh } else { NAN }, if h == h { h } else if w == w { w * bh / bw } else { NAN }, bw / bh) }
+        }
+    }
+    if w == w && h == h && h > 0.0 { return (w, h, w / h) }
+    if name == "img" {
+        let alt = p.dom.attr_text(n, "alt")
+        return (if w == w { w } else { std.num.min(p.fonts.width(slot, alt, st.size, 0.0), 300.0) }, if h == h { h } else if alt.is_empty() { 0.0 } else { line }, 0.0)
+    }
+    (if w == w { w } else { 300.0 }, if h == h { h } else { 150.0 }, if name == "svg" { 0.0 } else { 2.0 })
+}
+
+/// The least width without anything sticking out, and the width without a single line break. Borders are
+/// included, margins aren't.
+priv fn Site.spans(mut p: Site, b: u32) -> (f32, f32) needs { std.sys.Fs } {
+    if p.boxes[b.to_u64()].most >= 0.0 { return (p.boxes[b.to_u64()].least, p.boxes[b.to_u64()].most) }
+    let (low, high) = p.measure_spans(b, true)
+    p.boxes[b.to_u64()].least = low
+    p.boxes[b.to_u64()].most = high
+    (low, high)
+}
+
+/// Without `asked` the width in the style doesn't count.
+priv fn Site.measure_spans(mut p: Site, b: u32, asked: bool) -> (f32, f32) needs { std.sys.Fs } {
+    let known = p.boxes[b.to_u64()]
+    let st = p.styles.list[known.style.to_u64()]
+    let e = p.edges(b, 0.0)
+    let edge = e.across()
+    let (low, high): (f32, f32) = (0.0, 0.0)
+    let fixed = p.wanted(st, st.width, NAN, edge)
+    if asked && is_set(fixed) { low = fixed; high = fixed } else {
+        match known.inside {
+            .Replaced => {
+                let (w, h, ratio) = p.natural(b)
+                let tall = p.wanted(st, st.height, NAN, e.along())
+                let r = if st.aspect > 0.0 { st.aspect } else { ratio }
+                let v = if is_set(tall) && r > 0.0 { (tall - e.along()) * r } else if is_set(w) { w } else { 300.0 }
+                let _ = h
+                low = if st.max_width is .Pct { .. } { 0.0 } else if st.width is .Pct { .. } { 0.0 } else { v }
+                high = v
+            },
+            .Lines | .Inline => { let r = LineSpan {}; p.line_spans(b, mut r); r.end(); low = r.low; high = r.high },
+            .Table => { let (l, h) = p.table_spans(b); low = l; high = h },
+            _ => {
+                let row = known.inside == .Flex && !st.column
+                let gap = or_zero(p.styles.px(st.column_gap, 0.0))
+                let tracks: f32 = 0.0
+                if known.inside == .Grid && st.columns != 0 {
+                    // Tracks of a fixed width count as they are.
+                    for t in p.styles.tracks[st.columns.to_u64() - 1].list { tracks += or_zero(p.styles.px(t.max, NAN)) }
+                }
+                let count: f32 = 0.0
+                let c = known.first
+                while c != 0 {
+                    let k = p.boxes[c.to_u64()]
+                    if !k.out {
+                        let m = p.edges(c, 0.0)
+                        let side = or_zero(m.margin[1]) + or_zero(m.margin[3])
+                        let (l, h) = p.spans(c)
+                        if row { high += h + side; low = if st.wrap { std.num.max(low, l + side) } else { low + l + side }; count += 1.0 } else { low = std.num.max(low, l + side); high = std.num.max(high, h + side) }
+                    }
+                    c = k.next
+                }
+                if row && count > 1.0 { high += gap * (count - 1.0); if !st.wrap { low += gap * (count - 1.0) } }
+                if known.inside == .Grid && st.columns != 0 {
+                    let n = p.styles.tracks[st.columns.to_u64() - 1].list.len().to_f32()
+                    high = std.num.max(high * (if tracks > 0.0 { 1.0 } else { n }) + gap * (n - 1.0), tracks + gap * (n - 1.0))
+                    low = std.num.max(low, tracks)
+                }
+            },
+        }
+        low += edge
+        high += edge
+        if st.flow_x != .Visible { low = std.num.min(low, edge) }
+    }
+    low = p.bounded(st, low, true, NAN, edge)
+    high = std.num.max(p.bounded(st, high, true, NAN, edge), low)
+    (low, high)
+}
+
+/// The longest word and the longest line so far.
+priv struct LineSpan { low: f32 = 0.0, high: f32 = 0.0, word: f32 = 0.0, line: f32 = 0.0, space: f32 = 0.0, any: bool = false }
+priv fn LineSpan.cut(mut r: LineSpan) { r.low = std.num.max(r.low, r.word); r.word = 0.0 }
+priv fn LineSpan.end(mut r: LineSpan) { r.cut(); r.high = std.num.max(r.high, r.line); r.line = 0.0; r.space = 0.0; r.any = false }
+priv fn LineSpan.add(mut r: LineSpan, w: f32) { if r.any { r.line += r.space }; r.space = 0.0; r.line += w; r.word += w; r.any = true }
+
+priv fn Site.line_spans(mut p: Site, b: u32, mut r: LineSpan) needs { std.sys.Fs } {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        if k.out { c = k.next; continue }
+        match k.inside {
+            .Break => r.end(),
+            .Text => {
+                let st = p.styles.list[k.style.to_u64()]
+                let slot = slot_of(st.face, st.bold, st.italic)
+                let keep = st.space == .Pre || st.space == .PreWrap
+                let wraps = st.space != .NoWrap && st.space != .Pre
+                let text = p.text_of_box(c)
+                let t: [u8] = text
+                let i: u64 = 0
+                while i < t.len() {
+                    if t[i] <= ' ' {
+                        let line = t[i] == '\n' && (keep || st.space == .PreLine)
+                        i += 1
+                        if line { r.end(); continue }
+                        let w = p.fonts.advance(slot, 32) * st.size + st.spacing
+                        if keep { r.line += r.space + w; r.space = 0.0 } else { r.space = w }
+                        if wraps { r.cut() } else { r.word += w }
+                        continue
+                    }
+                    let (end, w) = p.word_at(t, i, slot, st)
+                    r.add(w)
+                    if wraps && end < t.len() && t[end] > ' ' { r.cut() }
+                    i = end
+                }
+            },
+            .Inline => {
+                let e = p.edges(c, 0.0)
+                r.add(or_zero(e.margin[3]) + e.border[3] + e.padding[3])
+                p.line_spans(c, mut r)
+                r.line += or_zero(e.margin[1]) + e.border[1] + e.padding[1]
+            },
+            _ => {
+                let e = p.edges(c, 0.0)
+                let side = or_zero(e.margin[1]) + or_zero(e.margin[3])
+                let (l, h) = p.spans(c)
+                r.cut()
+                r.add(h + side)
+                r.word = l + side
+                r.cut()
+            },
+        }
+        c = k.next
+    }
+}
+
+/// The words of a text box.
+pub fn Site.text_of_box(p: Site, b: u32) -> str {
+    let k = p.boxes[b.to_u64()]
+    if k.made == 0 { return p.dom.nodes[k.node.to_u64()].text.clone() }
+    let st = p.styles.list[k.style.to_u64()]
+    if st.content == 0 { return "" }
+    // Strings, `attr()` and counters, side by side.
+    let out = ""
+    for part in split_outside(p.styles.texts[st.content.to_u64() - 1], ' ') {
+        if part.starts_with("\"") || part.starts_with("'") { out.push(css_text(unquote(part))) } else if part.starts_with("attr(") { out.push(p.dom.attr_text(k.node, part[5..part.len() - 1].trim())) } else if part == "open-quote" { out.push("\u{201C}") } else if part == "close-quote" { out.push("\u{201D}") } else if part == "/" { break }
+    }
+    out
+}
+
+/// Replaces `\2014 ` and the like.
+priv fn css_text(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' || i + 1 >= b.len() { out.push_byte(b[i]); i += 1; continue }
+        i += 1
+        let v: u32 = 0
+        let k = i
+        while k < b.len() && k < i + 6 {
+            let c = b[k] | 32
+            let d = if b[k] >= '0' && b[k] <= '9' { (b[k] - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() } else { break }
+            v = v * 16 + d
+            k += 1
+        }
+        if k == i { out.push_byte(b[i]); i += 1; continue }
+        i = k
+        if i < b.len() && b[i] == ' ' { i += 1 }
+        push_char(mut out, v)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 { out.push_byte((0xC0 | c >> 6).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) } else if c < 0x10000 { out.push_byte((0xE0 | c >> 12).to_u8()); out.push_byte((0x80 | c >> 6 & 63).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) } else if c < 0x110000 { out.push_byte((0xF0 | c >> 18).to_u8()); out.push_byte((0x80 | c >> 12 & 63).to_u8()); out.push_byte((0x80 | c >> 6 & 63).to_u8()); out.push_byte((0x80 | c & 63).to_u8()) }
+}
+
+/// The character at `i` and how many bytes it takes.
+pub fn char_at(b: [u8], i: u64) -> (u32, u64) {
+    let c = b[i].to_u32()
+    if c < 0x80 { return (c, 1) }
+    let n: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }
+    if i + n > b.len() { return (0xFFFD, b.len() - i) }
+    let v = c & (if n == 4 { 7u32 } else if n == 3 { 15 } else { 31 })
+    for k in 1..n { v = v << 6 | (b[i + k].to_u32() & 63) }
+    (v, n)
+}
+
+/// A character as `text-transform` shows it.
+pub fn cased(c: u32, how: Casing, first: bool) -> u32 {
+    let up = how == .Upper || (how == .Title && first)
+    if up {
+        if (c >= 'a' && c <= 'z') || (c >= 0xE0 && c <= 0xFE && c != 0xF7) || (c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2) || (c >= 0x430 && c <= 0x44F) { return c - 32 }
+        if c >= 0x450 && c <= 0x45F { return c - 80 }
+        return c
+    }
+    if how == .Lower && ((c >= 'A' && c <= 'Z') || (c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3A9) || (c >= 0x410 && c <= 0x42F)) { return c + 32 }
+    c
+}
+
+/// Scripts in which a line may end after any character.
+priv fn breaks_anywhere(c: u32) -> bool { c >= 0x2E80 && ((c <= 0x9FFF && c != 0x3001 && c != 0x3002) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)) }
+
+/// Where the word at `i` ends, up to the next place for a line break, and how wide it is.
+priv fn Site.word_at(mut p: Site, t: [u8], i: u64, slot: u8, st: Style) -> (u64, f32) needs { std.sys.Fs } {
+    let w: f32 = 0.0
+    let k = i
+    let first = i == 0 || t[i - 1] <= ' '
+    while k < t.len() && t[k] > ' ' {
+        let (c, n) = char_at(t, k)
+        if k > i && breaks_anywhere(c) { break }
+        w += p.fonts.advance(slot, cased(c, st.casing, first && k == i)) * st.size + st.spacing
+        k += n
+        if breaks_anywhere(c) || c == 0x200B || st.break_all { break }
+        if c == '-' && k < t.len() && k > i + 1 && (t[k] | 32) >= 'a' && (t[k] | 32) <= 'z' { break }
+    }
+    (k, w)
+}
+
+// ---- placing one box ----
+
+/// Whether floats inside stay inside.
+priv fn Site.is_closed(p: Site, b: u32) -> bool {
+    let k = p.boxes[b.to_u64()]
+    let st = p.style_of(b)
+    k.level != 0 || k.out || (k.inside != .Block && k.inside != .Lines) || st.flow_x != .Visible || st.float != 0 || st.display == .Cell || p.boxes[k.parent.to_u64()].inside == .Flex || p.boxes[k.parent.to_u64()].inside == .Grid || k.parent == 0
+}
+
+priv fn join_margins(a: f32, b: f32) -> f32 { if a >= 0.0 && b >= 0.0 { std.num.max(a, b) } else if a < 0.0 && b < 0.0 { std.num.min(a, b) } else { a + b } }
+
+/// What a box is told by the one that holds it: how wide and high the room is, and perhaps the size it
+/// must have, borders included. What isn't known is NaN. With `tight` it is only as wide as it needs.
+@derive(Copy)
+priv struct Room { w: f32, h: f32 = NAN, set_w: f32 = NAN, set_h: f32 = NAN, tight: bool = false }
+
+priv fn bits(v: f32) -> u64 { if v != v { 0x7FC00001 } else { v.to_bits().to_u64() } }
+
+/// Gives a box its size and lays out what it holds. If `last` is false only the size counts.
+priv fn Site.lay(mut p: Site, b: u32, r: Room, last: bool) needs { std.sys.Fs } {
+    let at = b.to_u64()
+    let closed = p.is_closed(b)
+    let key = stir(stir(stir(stir(stir(11, at), bits(r.w)), bits(r.h)), bits(r.set_w)), bits(r.set_h) << 1 | (if r.tight { 1u64 } else { 0 }))
+    let reuse = closed || (p.floats.is_empty() && !p.boxes[at].leaks)
+    if reuse {
+        if p.boxes[at].key == key { return }
+        if !last {
+            if p.measured.lookup(key) is .Some(m) {
+                p.boxes[at].w = m.w
+                p.boxes[at].h = m.h
+                p.boxes[at].up = m.up
+                p.boxes[at].down = m.down
+                p.boxes[at].base = m.base
+                p.boxes[at].key = 0
+                return
+            }
+        }
+    }
+    p.boxes[at].around = r.w
+    p.boxes[at].up = 0.0
+    p.boxes[at].down = 0.0
+    p.boxes[at].base = -1.0
+    let st = p.styles.list[p.boxes[at].style.to_u64()]
+    let e = p.edges(b, r.w)
+    let (across, along) = (e.across(), e.along())
+    let inside = p.boxes[at].inside
+    let side = or_zero(e.margin[1]) + or_zero(e.margin[3])
+    if inside == .Replaced {
+        p.lay_replaced(b, r, st, e)
+    } else {
+        // The width.
+        let w = r.set_w
+        if !is_set(w) {
+            w = p.wanted(st, st.width, r.w, across)
+            if !is_set(w) {
+                let room = std.num.max(r.w - side, 0.0)
+                let tight = r.tight || inside == .Table || st.width == .FitContent
+                let ratio_h = if st.aspect > 0.0 { p.wanted(st, st.height, r.h, along) } else { NAN }
+                w = if is_set(ratio_h) { ratio_h * st.aspect } else if st.width == .MinContent { p.spans(b).0 } else if st.width == .MaxContent { p.spans(b).1 } else if tight { let (l, h) = p.spans(b); std.num.max(std.num.min(h, room), l) } else { room }
+            }
+            w = p.bounded(st, w, true, r.w, across)
+        }
+        let inner = std.num.max(w - across, 0.0)
+        p.boxes[at].w = w
+        // The height, if it doesn't depend on what is inside.
+        let h = r.set_h
+        if !is_set(h) {
+            h = p.wanted(st, st.height, r.h, along)
+            if !is_set(h) && st.aspect > 0.0 { h = w / st.aspect }
+            if is_set(h) { h = p.bounded(st, h, false, r.h, along) }
+        }
+        let inner_h = if is_set(h) { std.num.max(h - along, 0.0) } else { NAN }
+        let least = std.num.max(or_zero(p.wanted(st, st.min_height, r.h, along)) - along, 0.0)
+        // Floats belong to the nearest closed box.
+        let outer: Vec<Floating> = []
+        let (ox, oy) = (p.float_x, p.float_y)
+        if closed { outer = std.mem.take(mut p.floats); p.float_x = 0.0; p.float_y = 0.0 } else { p.float_x += e.border[3] + e.padding[3]; p.float_y += e.border[0] + e.padding[0] }
+        let count = p.floats.len()
+        let tall = match inside {
+            .Lines => p.lay_lines(b, inner, st, e, last),
+            .Flex => p.lay_flex(b, inner, inner_h, least, st, e, last),
+            .Grid => p.lay_grid(b, inner, inner_h, least, st, e, last),
+            .Table | .Rows => p.lay_table(b, inner, inner_h, st, e, last),
+            _ => p.lay_blocks(b, inner, inner_h, st, e, closed, is_set(h), last),
+        }
+        // A button keeps what it holds in the middle.
+        if last && is_set(inner_h) && tall < inner_h && inside != .Flex && inside != .Grid && p.dom.is(p.boxes[at].node, "button") && p.boxes[at].made == 0 { p.push_down(b, (inner_h - tall) / 2.0) }
+        if closed {
+            for f in p.floats { tall = std.num.max(tall, f.y1) }
+            p.floats = move outer
+        } else if p.floats.len() > count { p.boxes[at].leaks = true }
+        p.float_x = ox
+        p.float_y = oy
+        if !is_set(h) || (inside == .Table && tall + along > h) { h = tall + along }
+        if !is_set(r.set_h) { h = p.bounded(st, h, false, r.h, along) }
+        p.boxes[at].h = h
+    }
+    p.boxes[at].key = if last && reuse { key } else { 0 }
+    let k = p.boxes[at]
+    if reuse { p.measured.insert(key, Measured { w: k.w, h: k.h, up: k.up, down: k.down, base: k.base }) }
+}
+
+priv fn Site.lay_replaced(mut p: Site, b: u32, r: Room, st: Style, e: Edges) needs { std.sys.Fs } {
+    let (across, along) = (e.across(), e.along())
+    let (nw, nh, ratio) = p.natural(b)
+    if st.aspect > 0.0 { ratio = st.aspect }
+    let w = if is_set(r.set_w) { r.set_w } else { p.wanted(st, st.width, r.w, across) }
+    let h = if is_set(r.set_h) { r.set_h } else { p.wanted(st, st.height, r.h, along) }
+    let (free_w, free_h) = (!is_set(w), !is_set(h))
+    let room = std.num.max(r.w - or_zero(e.margin[1]) - or_zero(e.margin[3]), 0.0)
+    if free_w && !free_h { w = if ratio > 0.0 { (h - along) * ratio + across } else if is_set(nw) { nw + across } else { room } } else if free_w { w = if is_set(nw) { nw + across } else { std.num.min(room, 100000.0) } }
+    if free_w || !is_set(r.set_w) { w = p.bounded(st, w, true, r.w, across) }
+    if free_h { h = if ratio > 0.0 { (w - across) / ratio + along } else if is_set(nh) { nh + along } else { 150.0 + along } }
+    let bounded = if is_set(r.set_h) { h } else { p.bounded(st, h, false, r.h, along) }
+    if bounded != h && free_w && ratio > 0.0 { w = p.bounded(st, (bounded - along) * ratio + across, true, r.w, across) }
+    p.boxes[b.to_u64()].w = w
+    p.boxes[b.to_u64()].h = bounded
+    // The words of a field stand on the line; a picture stands on it as a whole.
+    let name = p.dom.nodes[p.boxes[b.to_u64()].node.to_u64()].text
+    if name == "input" || name == "select" { p.boxes[b.to_u64()].base = bounded / 2.0 + st.size * 0.35 }
+}
+
+// ---- blocks ----
+
+/// The room between floats for something `h` high at `y`: its left and right edge, from the start of the
+/// box that is being laid out.
+priv fn Site.gap_at(p: Site, y: f32, h: f32, w: f32) -> (f32, f32) {
+    let (left, right): (f32, f32) = (0.0, w)
+    for f in p.floats {
+        if f.y1 <= y + p.float_y || f.y0 >= y + p.float_y + std.num.max(h, 1.0) { continue }
+        if f.left { left = std.num.max(left, f.x1 - p.float_x) } else { right = std.num.min(right, f.x0 - p.float_x) }
+    }
+    (left, right)
+}
+
+/// The first place below `y` where a float ends.
+priv fn Site.below(p: Site, y: f32) -> f32 {
+    let out = std.f32.INFINITY
+    for f in p.floats { let e = f.y1 - p.float_y; if e > y + 0.01 { out = std.num.min(out, e) } }
+    if out == std.f32.INFINITY { y } else { out }
+}
+
+priv fn Site.past(p: Site, y: f32, sides: u8) -> f32 {
+    let out = y
+    for f in p.floats { if (f.left && sides & 1 != 0) || (!f.left && sides & 2 != 0) { out = std.num.max(out, f.y1 - p.float_y) } }
+    out
+}
+
+/// Puts a float at `y` or below.
+priv fn Site.lay_float(mut p: Site, c: u32, y: f32, w: f32, left_edge: f32, top_edge: f32, last: bool) needs { std.sys.Fs } {
+    p.lay(c, Room { w, tight: true }, last)
+    let e = p.edges(c, w)
+    let k = p.boxes[c.to_u64()]
+    let (mt, mr, mb, ml) = (or_zero(e.margin[0]), or_zero(e.margin[1]), or_zero(e.margin[2]), or_zero(e.margin[3]))
+    let (fw, fh) = (k.w + ml + mr, k.h + mt + mb)
+    let st = p.style_of(c)
+    let (to_left, clear) = (st.float < 0, st.clear)
+    let top = p.past(y, clear)
+    let (l, r) = p.gap_at(top, fh, w)
+    for _ in 0..200 {
+        if r - l >= fw - 0.01 || (l <= 0.0 && r >= w) { break }
+        let next = p.below(top)
+        if next <= top { break }
+        top = next
+        let (l2, r2) = p.gap_at(top, fh, w)
+        l = l2
+        r = r2
+    }
+    let x = if to_left { l } else { r - fw }
+    p.boxes[c.to_u64()].x = left_edge + x + ml
+    p.boxes[c.to_u64()].y = top_edge + top + mt
+    if fh > 0.0 && fw > 0.0 { p.floats.push(Floating { left: to_left, x0: x + p.float_x, x1: x + fw + p.float_x, y0: top + p.float_y, y1: top + fh + p.float_y }) }
+}
+
+priv fn Site.lay_blocks(mut p: Site, b: u32, w: f32, h: f32, st: Style, e: Edges, closed: bool, fixed: bool, last: bool) -> f32 needs { std.sys.Fs } {
+    let (left, top) = (e.border[3] + e.padding[3], e.border[0] + e.padding[0])
+    let y: f32 = 0.0
+    let pending: f32 = 0.0
+    // Whether the margin of the first child may still stick out at the top.
+    let open_top = !closed && top == 0.0
+    let first = true
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        let next = k.next
+        if k.out {
+            p.boxes[c.to_u64()].x = left
+            p.boxes[c.to_u64()].y = top + y + (if first && open_top { 0.0 } else { pending })
+            c = next
+            continue
+        }
+        if p.is_float(c) { p.lay_float(c, y + pending, w, left, top, last); c = next; continue }
+        let m = p.edges(c, w)
+        let ks = p.styles.list[k.style.to_u64()]
+        let mt = or_zero(m.margin[0])
+        let guess = y + (if first && open_top { 0.0 } else { join_margins(pending, mt) })
+        let cleared = if ks.clear != 0 { p.past(guess, ks.clear) } else { guess }
+        let (fx, fy) = (p.float_x, p.float_y)
+        let (l, r): (f32, f32) = (0.0, w)
+        if p.is_closed(c) {
+            // Such a box goes beside floats, or below them if there is no room.
+            if !p.floats.is_empty() {
+                let need = std.num.min(or_zero(p.wanted(ks, ks.width, w, m.across())) + or_zero(m.margin[1]) + or_zero(m.margin[3]), w)
+                if need == 0.0 { need = std.num.min(p.spans(c).0, w) }
+                for _ in 0..200 {
+                    let (l2, r2) = p.gap_at(cleared, 1.0, w)
+                    l = l2
+                    r = r2
+                    if r - l >= need - 0.01 { break }
+                    let lower = p.below(cleared)
+                    if lower <= cleared { break }
+                    cleared = lower
+                }
+            }
+            p.lay(c, Room { w: r - l, h }, last)
+        } else {
+            p.float_y = fy + cleared
+            p.float_x = fx + or_zero(m.margin[3])
+            p.lay(c, Room { w, h }, last)
+            p.float_x = fx
+            p.float_y = fy
+        }
+        let done = p.boxes[c.to_u64()]
+        let over = join_margins(mt, done.up)
+        let under = join_margins(or_zero(m.margin[2]), done.down)
+        // Sideways: `auto` margins share what is left.
+        let spare = r - l - done.w
+        let (ml, mr) = (m.margin[3], m.margin[1])
+        let x = if !is_set(ml) && !is_set(mr) { std.num.max(spare / 2.0, 0.0) } else if !is_set(ml) { std.num.max(spare - mr, 0.0) } else {
+            let around = p.styles.list[p.boxes[b.to_u64()].style.to_u64()].text_align
+            // `<center>` moves blocks too.
+            if around == .Center && spare > 0.0 && ml == 0.0 && p.dom.is(p.boxes[b.to_u64()].node, "center") { spare / 2.0 } else { ml }
+        }
+        if done.h == 0.0 && m.along() == 0.0 && !p.is_closed(c) && done.pieces == done.pieces_end {
+            // Nothing in it: its margins melt together.
+            pending = join_margins(join_margins(pending, over), under)
+            p.boxes[c.to_u64()].x = left + l + x
+            p.boxes[c.to_u64()].y = top + y + pending
+            c = next
+            continue
+        }
+        let place = y + (if first && open_top { 0.0 } else { join_margins(pending, over) })
+        if first && open_top { p.boxes[b.to_u64()].up = join_margins(pending, over) }
+        if cleared > guess { place = std.num.max(place, cleared) }
+        p.boxes[c.to_u64()].x = left + l + x
+        p.boxes[c.to_u64()].y = top + place
+        if p.boxes[b.to_u64()].base < 0.0 && done.base >= 0.0 { p.boxes[b.to_u64()].base = top + place + done.base }
+        y = place + done.h
+        pending = under
+        first = false
+        c = next
+    }
+    let _ = st
+    if !closed && !fixed && e.border[2] + e.padding[2] == 0.0 {
+        if first { p.boxes[b.to_u64()].up = pending } else { p.boxes[b.to_u64()].down = pending }
+        return y
+    }
+    std.num.max(y + pending, 0.0)
+}
+
+// ---- lines ----
+
+priv struct Line {
+    pieces: Vec<Piece> = [],
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    left: f32 = 0.0,
+    right: f32 = 0.0,
+    wide: f32,
+    top_edge: f32,
+    left_edge: f32,
+    up: f32 = 0.0,
+    down: f32 = 0.0,
+    /// Pieces that go to the top or bottom of the line once its height is known.
+    late: Vec<(u64, bool)> = [],
+    /// The elements that are open here, and their piece in this line.
+    open: Vec<(u32, u64)> = [],
+    space: f32 = 0.0,
+    /// Whether the line may end here.
+    may_end: bool = false,
+    empty: bool = true,
+    count: u32 = 0,
+    st: Style,
+    slot: u8,
+    base: f32 = -1.0,
+    full: bool = false,
+}
+
+priv fn line_height(st: Style) -> f32 { if st.line < 0.0 { 0.0 - st.line * st.size } else { st.line } }
+
+/// Makes room above and below the letters' line for text of a style.
+priv fn Site.make_tall(mut p: Site, mut l: Line, st: Style, raise: f32) -> (f32, f32) needs { std.sys.Fs } {
+    let (a, d) = p.fonts.heights(slot_of(st.face, st.bold, st.italic))
+    let (up, down) = (a * st.size, d * st.size)
+    let extra = (line_height(st) - up - down) / 2.0
+    l.up = std.num.max(l.up, up + extra + raise)
+    l.down = std.num.max(l.down, down + extra - raise)
+    (up, down)
+}
+
+/// How far text of an element is raised above the line of its parent.
+priv fn Site.raise_of(p: Site, b: u32) -> f32 {
+    let out: f32 = 0.0
+    let i = b
+    while i != 0 && (p.boxes[i.to_u64()].inside == .Inline || p.boxes[i.to_u64()].inside == .Text) {
+        if p.boxes[i.to_u64()].inside == .Inline {
+            let st = p.style_of(i)
+            match st.vertical { .Sub => out -= st.size * 0.2, .Super => out += st.size * 0.4, _ => {} }
+        }
+        i = p.boxes[i.to_u64()].parent
+    }
+    out
+}
+
+priv fn Site.start_line(mut p: Site, mut l: Line) needs { std.sys.Fs } {
+    let (left, right) = p.gap_at(l.y, line_height(l.st), l.wide)
+    l.left = left
+    l.right = right
+    l.x = left
+    l.empty = true
+    l.space = 0.0
+    l.may_end = false
+    l.up = -100000.0
+    l.down = -100000.0
+    let st = l.st
+    let _ = p.make_tall(mut l, st, 0.0)
+    for i in 0..l.open.len() {
+        let b = l.open[i].0
+        l.open[i].1 = l.pieces.len()
+        l.pieces.push(Piece { of: b, from: 0, to: 0, x: l.x, y: 0.0, w: 0.0, h: 0.0 })
+    }
+}
+
+/// Ends the line: aligns its pieces and puts them on the page.
+priv fn Site.end_line(mut p: Site, mut l: Line, forced: bool) needs { std.sys.Fs } {
+    if l.full { l.pieces.clear(); return }
+    if l.empty && !forced {
+        // Nothing to see, so no line. Elements that are open go on in the next.
+        l.pieces.clear()
+        l.late.clear()
+        return
+    }
+    for (b, i) in l.open { l.pieces[i].w = l.x - l.pieces[i].x; let _ = b }
+    let over = l.x > l.right + 0.5
+    l.count += 1
+    let limit = l.st.clamp > 0 && l.count >= l.st.clamp.to_u32()
+    if (over && l.st.ellipsis && l.st.flow_x != .Visible) || (limit && !forced) { p.add_dots(mut l) }
+    let high = l.up + l.down
+    for (i, bottom) in l.late { high = std.num.max(high, l.pieces[i].h); let _ = bottom }
+    let shift = match l.st.text_align { .Center => std.num.max((l.right - l.x) / 2.0, 0.0), .End => std.num.max(l.right - l.x, 0.0), _ => 0.0 }
+    for i in 0..l.pieces.len() {
+        l.pieces[i].x += shift + l.left_edge
+        l.pieces[i].y += l.y + l.up + l.top_edge
+    }
+    for (i, bottom) in l.late { l.pieces[i].y = l.y + l.top_edge + (if bottom { high - l.pieces[i].h } else { 0.0 }) }
+    if l.base < 0.0 { l.base = l.y + l.up + l.top_edge }
+    for i in 0..l.pieces.len() {
+        let q = l.pieces[i]
+        let k = p.boxes[q.of.to_u64()].inside
+        if k == .Text || k == .Inline { p.pieces.push(q) } else {
+            // Pictures and the like are boxes with a place of their own.
+            let e = p.edges(q.of, l.wide)
+            p.boxes[q.of.to_u64()].x = q.x + or_zero(e.margin[3])
+            p.boxes[q.of.to_u64()].y = q.y + or_zero(e.margin[0])
+        }
+    }
+    l.pieces.clear()
+    l.late.clear()
+    l.y += high
+    if limit { l.full = true }
+}
+
+/// Shortens the last text in a line that is too long, to make room for three dots.
+priv fn Site.add_dots(mut p: Site, mut l: Line) needs { std.sys.Fs } {
+    let i = l.pieces.len()
+    while i > 0 {
+        i -= 1
+        let q = l.pieces[i]
+        if q.to == 0 { continue }
+        let st = p.styles.list[p.boxes[q.of.to_u64()].style.to_u64()]
+        let slot = slot_of(st.face, st.bold, st.italic)
+        let room = l.right - q.x - p.fonts.advance(slot, 0x2026) * st.size
+        if room <= 0.0 && i > 0 { l.pieces[i].w = 0.0; l.pieces[i].to = q.from; continue }
+        let text = p.text_of_box(q.of)
+        let t: [u8] = text
+        let (k, w): (u64, f32) = (q.from.to_u64(), 0.0)
+        while k < q.to.to_u64() {
+            let (c, n) = char_at(t, k)
+            let a = p.fonts.advance(slot, cased(c, st.casing, false)) * st.size + st.spacing
+            if w + a > room { break }
+            w += a
+            k += n
+        }
+        l.pieces[i].to = k.to_u32()
+        l.pieces[i].w = l.right - q.x
+        l.pieces[i].dots = true
+        l.x = std.num.min(l.x, l.right)
+        return
+    }
+}
+
+priv fn Site.next_line(mut p: Site, mut l: Line, forced: bool) needs { std.sys.Fs } {
+    p.end_line(mut l, forced)
+    p.start_line(mut l)
+}
+
+/// Goes on in a new line if `w` doesn't fit, below floats if need be.
+priv fn Site.make_way(mut p: Site, mut l: Line, w: f32) needs { std.sys.Fs } {
+    if l.x + l.space + w <= l.right + 0.02 { return }
+    if !l.empty { if l.may_end || l.space > 0.0 { p.next_line(mut l, false) } else { return } }
+    for _ in 0..100 {
+        if l.x + w <= l.right + 0.02 || (l.left <= 0.0 && l.right >= l.wide) { return }
+        let lower = p.below(l.y)
+        if lower <= l.y { return }
+        l.y = lower
+        l.pieces.clear()
+        p.start_line(mut l)
+    }
+}
+
+priv fn Site.lay_lines(mut p: Site, b: u32, w: f32, st: Style, e: Edges, last: bool) -> f32 needs { std.sys.Fs } {
+    let from = p.pieces.len()
+    let l = Line { wide: w, top_edge: e.border[0] + e.padding[0], left_edge: e.border[3] + e.padding[3], st, slot: slot_of(st.face, st.bold, st.italic) }
+    p.start_line(mut l)
+    l.x += or_zero(p.styles.px(st.indent, w))
+    p.flow(b, mut l, st, last)
+    p.end_line(mut l, false)
+    let at = b.to_u64()
+    if last {
+        p.boxes[at].pieces = from.to_u32()
+        p.boxes[at].pieces_end = p.pieces.len().to_u32()
+    } else {
+        // Marks that there is something, for the caller; the pieces themselves are thrown away.
+        p.boxes[at].pieces = 0
+        p.boxes[at].pieces_end = (p.pieces.len() - from).to_u32()
+        p.pieces.truncate(from)
+    }
+    p.boxes[at].base = l.base
+    l.y
+}
+
+priv fn Site.flow(mut p: Site, b: u32, mut l: Line, st: Style, last: bool) needs { std.sys.Fs } {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        if k.out {
+            p.boxes[c.to_u64()].x = l.x + l.space + l.left_edge
+            p.boxes[c.to_u64()].y = l.y + l.top_edge
+            c = k.next
+            continue
+        }
+        match k.inside {
+            .Text => p.flow_text(c, mut l),
+            .Break => {
+                p.next_line(mut l, true)
+                let clear = p.style_of(c).clear
+                if clear != 0 { let lower = p.past(l.y, clear); if lower > l.y { l.y = lower; l.pieces.clear(); p.start_line(mut l) } }
+            },
+            .Inline => {
+                if p.is_float(c) { p.boxes[c.to_u64()].level = 0; p.settle(c); continue }
+                let e = p.edges(c, l.wide)
+                let start = or_zero(e.margin[3])
+                let edge = e.border[3] + e.padding[3]
+                if edge + start > 0.0 && l.space > 0.0 { l.x += l.space; l.space = 0.0; l.may_end = true }
+                l.x += start
+                l.open.push((c, l.pieces.len()))
+                l.pieces.push(Piece { of: c, from: 0, to: 0, x: l.x + (if edge == 0.0 && start == 0.0 { l.space } else { 0.0 }), y: 0.0, w: 0.0, h: 0.0 })
+                l.x += edge
+                let own = p.styles.list[k.style.to_u64()]
+                p.flow(c, mut l, own, last)
+                l.x += e.border[1] + e.padding[1]
+                let i = l.open[l.open.len() - 1].1
+                l.open.truncate(l.open.len() - 1)
+                if i < l.pieces.len() { l.pieces[i].w = l.x - l.pieces[i].x }
+                l.x += or_zero(e.margin[1])
+                if edge > 0.0 && e.border[1] + e.padding[1] > 0.0 && l.pieces.len() > i { let _ = p.make_tall(mut l, own, 0.0); l.empty = false }
+            },
+            _ => {
+                if p.is_float(c) {
+                    let used = p.floats.len()
+                    p.lay_float(c, l.y, l.wide, l.left_edge, l.top_edge, last)
+                    if p.floats.len() > used {
+                        // The line gets shorter by what the float takes.
+                        let (left, right) = p.gap_at(l.y, line_height(l.st), l.wide)
+                        let move_by = left - l.left
+                        if move_by != 0.0 { for i in 0..l.pieces.len() { l.pieces[i].x += move_by }; l.x += move_by; l.left = left }
+                        l.right = right
+                    }
+                } else { p.flow_box(c, mut l, st, last) }
+            },
+        }
+        if l.full { return }
+        c = k.next
+    }
+}
+
+/// Puts a picture, field or other box into the line.
+priv fn Site.flow_box(mut p: Site, c: u32, mut l: Line, st: Style, last: bool) needs { std.sys.Fs } {
+    p.lay(c, Room { w: l.wide, tight: true }, last)
+    let e = p.edges(c, l.wide)
+    let k = p.boxes[c.to_u64()]
+    let (w, h) = (k.w + or_zero(e.margin[1]) + or_zero(e.margin[3]), k.h + or_zero(e.margin[0]) + or_zero(e.margin[2]))
+    let wraps = l.st.space != .NoWrap && l.st.space != .Pre
+    if wraps { l.may_end = true; p.make_way(mut l, w) }
+    if !l.empty { l.x += l.space }
+    l.space = 0.0
+    let own = p.styles.list[k.style.to_u64()]
+    let hidden = own.flow_y != .Visible && k.inside != .Replaced
+    let base = if k.base >= 0.0 && !hidden { or_zero(e.margin[0]) + k.base } else { h }
+    let y: f32 = 0.0 - base
+    match own.vertical {
+        .Middle => y = 0.0 - st.size * 0.25 - h / 2.0,
+        .Top => l.late.push((l.pieces.len(), false)),
+        .Bottom => l.late.push((l.pieces.len(), true)),
+        .Super => y -= st.size * 0.4,
+        .Sub => y += st.size * 0.2,
+        _ => {},
+    }
+    if own.vertical != .Top && own.vertical != .Bottom { l.up = std.num.max(l.up, 0.0 - y); l.down = std.num.max(l.down, y + h) }
+    l.pieces.push(Piece { of: c, from: 0, to: 0, x: l.x, y, w, h })
+    l.x += w
+    l.empty = false
+    l.may_end = wraps
+}
+
+priv fn Site.flow_text(mut p: Site, b: u32, mut l: Line) needs { std.sys.Fs } {
+    let st = p.styles.list[p.boxes[b.to_u64()].style.to_u64()]
+    let slot = slot_of(st.face, st.bold, st.italic)
+    let keep = st.space == .Pre || st.space == .PreWrap
+    let wraps = st.space != .NoWrap && st.space != .Pre
+    let text = p.text_of_box(b)
+    let t: [u8] = text
+    let blank = p.fonts.advance(slot, 32) * st.size + st.spacing
+    let raise = p.raise_of(b)
+    let i: u64 = 0
+    // Where the last piece of this text ended, if it can go on.
+    while i < t.len() {
+        if t[i] <= ' ' {
+            if t[i] == '\n' && (keep || st.space == .PreLine) { let _ = p.make_tall(mut l, st, raise); p.next_line(mut l, true); if l.full { return }; i += 1; continue }
+            if keep {
+                let k = i
+                let w: f32 = 0.0
+                while k < t.len() && t[k] <= ' ' && t[k] != '\n' { w += if t[k] == '\t' { blank * 8.0 } else { blank }; k += 1 }
+                let (up, down) = p.make_tall(mut l, st, raise)
+                l.pieces.push(Piece { of: b, from: i.to_u32(), to: k.to_u32(), x: l.x, y: 0.0 - up - raise, w, h: up + down })
+                l.x += w
+                l.empty = false
+                l.may_end = wraps
+                i = k
+                continue
+            }
+            if !l.empty && l.space == 0.0 { l.space = blank }
+            i += 1
+            continue
+        }
+        let (end, w) = p.word_at(t, i, slot, st)
+        if wraps { p.make_way(mut l, w); if l.full { return } }
+        if l.x + (if l.empty { 0.0 } else { l.space }) + w > l.right + 0.02 && (st.break_words || st.break_all) && wraps && w > l.right - l.left {
+            // A word that fits no line is cut where the line ends.
+            let used = l.x + (if l.empty { 0.0 } else { l.space })
+            let k = i
+            w = 0.0
+            while k < end {
+                let (c, n) = char_at(t, k)
+                let a = p.fonts.advance(slot, cased(c, st.casing, false)) * st.size + st.spacing
+                if k > i && used + w + a > l.right { break }
+                w += a
+                k += n
+            }
+            end = k
+        }
+        let (up, down) = p.make_tall(mut l, st, raise)
+        let gap = if l.empty { 0.0 } else { l.space }
+        let n = l.pieces.len()
+        let joined = false
+        if n > 0 {
+            let q = l.pieces[n - 1]
+            // Words with one plain space in between stay one piece.
+            if q.of == b && q.to != 0 && ((q.to.to_u64() == i && gap == 0.0) || (q.to.to_u64() + 1 == i && t[i - 1] == ' ' && gap > 0.0)) {
+                l.pieces[n - 1].to = end.to_u32()
+                l.pieces[n - 1].w = l.x + gap + w - q.x
+                joined = true
+            }
+        }
+        if !joined { l.pieces.push(Piece { of: b, from: i.to_u32(), to: end.to_u32(), x: l.x + gap, y: 0.0 - up - raise, w, h: up + down }) }
+        l.x += gap + w
+        l.space = 0.0
+        l.empty = false
+        l.may_end = wraps && end < t.len() && t[end] > ' '
+        i = end
+        if l.may_end && l.x > l.right && st.break_words { p.next_line(mut l, false); if l.full { return } }
+    }
+}
+
+// ---- flex ----
+
+@derive(Copy)
+priv struct Item { of: u32, base: f32, size: f32, low: f32, high: f32, cross: f32 = 0.0, before: f32, after: f32, over: f32, under: f32, grow: f32, shrink: f32, order: i32, stuck: bool = false, stretch: bool = false, align: Align, line: u32 = 0 }
+
+/// Where the first item goes and how much is between two, for `justify-content` and the like.
+priv fn share_out(how: Align, spare: f32, n: u64) -> (f32, f32) {
+    let c = n.to_f32()
+    match how {
+        .Center => (spare / 2.0, 0.0), .End => (spare, 0.0),
+        .Between => if n > 1 && spare > 0.0 { (0.0, spare / (c - 1.0)) } else { (0.0, 0.0) },
+        .Around => if spare > 0.0 { (spare / c / 2.0, spare / c) } else { (spare / 2.0, 0.0) },
+        .Evenly => if spare > 0.0 { (spare / (c + 1.0), spare / (c + 1.0)) } else { (spare / 2.0, 0.0) },
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Lets the items of one line grow or shrink until they fill `room`.
+priv fn flex_line(mut items: Vec<Item>, from: u64, to: u64, room: f32) {
+    let sum: f32 = 0.0
+    for i in from..to { items[i].size = std.num.max(std.num.min(items[i].base, items[i].high), items[i].low); items[i].stuck = false; sum += items[i].size }
+    let growing = sum < room
+    for i in from..to {
+        let it = items[i]
+        if (if growing { it.grow } else { it.shrink }) == 0.0 || (growing && it.base > it.size) || (!growing && it.base < it.size) { items[i].stuck = true }
+    }
+    for _ in 0..to - from + 1 {
+        let (left, factor, scaled): (f32, f32, f32) = (room, 0.0, 0.0)
+        for i in from..to { let it = items[i]; if it.stuck { left -= it.size } else { left -= it.base; factor += if growing { it.grow } else { it.shrink }; scaled += it.shrink * it.base } }
+        if factor == 0.0 { return }
+        if factor < 1.0 { left *= factor }
+        if (growing && left < 0.0) || (!growing && left > 0.0) { left = 0.0 }
+        let wrong: f32 = 0.0
+        for i in from..to {
+            let it = items[i]
+            if it.stuck { continue }
+            let v = if growing { it.base + left * it.grow / factor } else if scaled > 0.0 { it.base + left * it.shrink * it.base / scaled } else { it.base }
+            items[i].size = std.num.max(std.num.min(v, it.high), it.low)
+            wrong += items[i].size - v
+        }
+        if std.f32.abs(wrong) < 0.01 {
+            return
+        }
+        for i in from..to {
+            let it = items[i]
+            if !it.stuck && ((wrong > 0.0 && it.size == it.low) || (wrong < 0.0 && it.size == it.high)) { items[i].stuck = true }
+        }
+    }
+}
+
+priv fn Site.lay_flex(mut p: Site, b: u32, w: f32, h: f32, least: f32, st: Style, e: Edges, last: bool) -> f32 needs { std.sys.Fs } {
+    let row = !st.column
+    let (left, top) = (e.border[3] + e.padding[3], e.border[0] + e.padding[0])
+    let gap = or_zero(p.styles.px(if row { st.column_gap } else { st.row_gap }, if row { w } else { or_zero(h) }))
+    let cross_gap = or_zero(p.styles.px(if row { st.row_gap } else { st.column_gap }, w))
+    let items: Vec<Item> = []
+    let c = p.boxes[b.to_u64()].first
+    let sorted = true
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        if k.out {
+            p.boxes[c.to_u64()].x = left
+            p.boxes[c.to_u64()].y = top
+            c = k.next
+            continue
+        }
+        let m = p.edges(c, w)
+        let ks = p.styles.list[k.style.to_u64()]
+        let align = if ks.own == .Auto { if st.items == .Normal { Align.Stretch } else { st.items } } else if ks.own == .Normal { Align.Stretch } else { ks.own }
+        let (before, after, over, under) = if row { (m.margin[3], m.margin[1], m.margin[0], m.margin[2]) } else { (m.margin[0], m.margin[2], m.margin[3], m.margin[1]) }
+        let free_cross = if row { !is_set(p.styles.px(ks.height, h)) } else { !is_set(p.styles.px(ks.width, w)) }
+        let stretch = align == .Stretch && free_cross && is_set(over) && is_set(under)
+        let edge = if row { m.across() } else { m.along() }
+        let inner = if row { w } else { h }
+        let size = if row { ks.width } else { ks.height }
+        let base = match ks.basis {
+            .Auto => p.wanted(ks, size, inner, edge),
+            .MaxContent | .MinContent | .FitContent => NAN,
+            o => p.wanted(ks, o, inner, edge),
+        }
+        let low: f32 = 0.0
+        if row {
+            let (l, g) = p.spans(c)
+            if !is_set(base) {
+                base = g
+                if k.inside == .Replaced { p.lay(c, Room { w, h, tight: true }, false); base = p.boxes[c.to_u64()].w }
+            }
+            low = p.wanted(ks, ks.min_width, w, edge)
+            if !is_set(low) {
+                let asked = p.wanted(ks, ks.width, w, edge)
+                low = if ks.flow_x != .Visible { edge } else if is_set(asked) { std.num.min(p.measure_spans(c, false).0, asked) } else { l }
+            }
+        } else {
+            let content = NAN
+            if !is_set(base) || (ks.flow_y == .Visible && !is_set(p.wanted(ks, ks.min_height, h, edge))) {
+                let set_w = if stretch { p.bounded(ks, std.num.max(w - or_zero(over) - or_zero(under), 0.0), true, w, m.across()) } else { NAN }
+                p.lay(c, Room { w, set_w, tight: true }, false)
+                content = p.boxes[c.to_u64()].h
+            }
+            if !is_set(base) { base = content }
+            low = p.wanted(ks, ks.min_height, h, edge)
+            if !is_set(low) { low = if ks.flow_y != .Visible || !is_set(content) { edge } else { let asked = p.wanted(ks, ks.height, h, edge); if is_set(asked) { std.num.min(content, asked) } else { content } } }
+        }
+        let high = p.wanted(ks, if row { ks.max_width } else { ks.max_height }, inner, edge)
+        if !is_set(high) { high = 1000000000.0 }
+        low = std.num.min(low, if row { if is_set(p.styles.px(ks.min_width, w)) { low } else { high } } else { high })
+        if ks.order != 0 { sorted = false }
+        items.push(Item { of: c, base, size: base, low, high, before, after, over, under, grow: ks.grow, shrink: ks.shrink, order: ks.order, align, stretch })
+        c = k.next
+    }
+    if items.is_empty() { return 0.0 }
+    if !sorted { items.sort_by({ (a: Item, z: Item) -> Ordering => a.order.cmp(z.order) }) }
+    if st.reverse { items.reverse() }
+    // Breaks the items into lines.
+    let main = if row { w } else { h }
+    let starts: Vec<u64> = [0]
+    if st.wrap && is_set(main) {
+        let x: f32 = 0.0
+        for i in 0..items.len() {
+            let it = items[i]
+            let v = std.num.max(std.num.min(it.base, it.high), it.low) + or_zero(it.before) + or_zero(it.after)
+            if i > starts[starts.len() - 1] && x + v > main + 0.02 { starts.push(i); x = 0.0 }
+            x += v + gap
+        }
+    }
+    let lines = starts.len()
+    starts.push(items.len())
+    // The size of every item along its line, then across.
+    let longest: f32 = 0.0
+    let crosses: Vec<f32> = []
+    for n in 0..lines {
+        let (from, to) = (starts[n], starts[n + 1])
+        let used = gap * (to - from - 1).to_f32()
+        for i in from..to { used += or_zero(items[i].before) + or_zero(items[i].after) }
+        let natural = used
+        for i in from..to { natural += std.num.max(std.num.min(items[i].base, items[i].high), items[i].low) }
+        let room = if is_set(main) { main } else { std.num.max(natural, least) }
+        flex_line(mut items, from, to, room - used)
+        let most: f32 = 0.0
+        for i in from..to {
+            let it = items[i]
+            if row { p.lay(it.of, Room { w, h, set_w: it.size }, false); items[i].cross = p.boxes[it.of.to_u64()].h } else {
+                let ks = p.styles.list[p.boxes[it.of.to_u64()].style.to_u64()]
+                let m = p.edges(it.of, w)
+                let set_w = if it.stretch && lines == 1 { p.bounded(ks, std.num.max(w - it.over - it.under, 0.0), true, w, m.across()) } else { NAN }
+                p.lay(it.of, Room { w, h, set_w, set_h: it.size, tight: true }, false)
+                items[i].cross = p.boxes[it.of.to_u64()].w
+            }
+            most = std.num.max(most, items[i].cross + or_zero(it.over) + or_zero(it.under))
+        }
+        longest = std.num.max(longest, room)
+        crosses.push(most)
+    }
+    let cross_room = if row { h } else { w }
+    let whole = cross_gap * (lines - 1).to_f32()
+    for v in crosses { whole += v }
+    if lines == 1 && !st.wrap { if is_set(cross_room) { crosses[0] = cross_room } else { crosses[0] = std.num.max(crosses[0], least) }; whole = crosses[0] } else if row && !is_set(cross_room) { cross_room = std.num.max(whole, least) }
+    let (at, between) = if is_set(cross_room) { share_out(st.lines, cross_room - whole, lines) } else { (0.0f32, 0.0f32) }
+    if is_set(cross_room) && (st.lines == .Normal || st.lines == .Stretch) && cross_room > whole { let more = (cross_room - whole) / lines.to_f32(); for i in 0..lines { crosses[i] += more } }
+    let cross_at = at
+    for n in 0..lines {
+        let (from, to) = (starts[n], starts[n + 1])
+        let used = gap * (to - from - 1).to_f32()
+        let autos: f32 = 0.0
+        let base_line: f32 = 0.0
+        for i in from..to {
+            let it = items[i]
+            used += it.size + or_zero(it.before) + or_zero(it.after)
+            if !is_set(it.before) { autos += 1.0 }
+            if !is_set(it.after) { autos += 1.0 }
+            if row && it.align == .Baseline { base_line = std.num.max(base_line, or_zero(it.over) + std.num.max(p.boxes[it.of.to_u64()].base, 0.0)) }
+        }
+        let room = if is_set(main) { main } else { longest }
+        let spare = room - used
+        let auto_share = if autos > 0.0 { std.num.max(spare, 0.0) / autos } else { 0.0 }
+        let how = if st.reverse { match st.justify { .Normal | .Start | .Stretch => Align.End, .End => Align.Start, o => o } } else { st.justify }
+        let (x, step) = if autos > 0.0 { (0.0f32, 0.0f32) } else { share_out(how, spare, to - from) }
+        for i in from..to {
+            let it = items[i]
+            let cross = crosses[n]
+            let ks = p.styles.list[p.boxes[it.of.to_u64()].style.to_u64()]
+            let m = p.edges(it.of, w)
+            let set = if it.stretch { p.bounded(ks, std.num.max(cross - it.over - it.under, 0.0), !row, if row { h } else { w }, if row { m.along() } else { m.across() }) } else { NAN }
+            if row { p.lay(it.of, Room { w, h: if is_set(set) { set } else { h }, set_w: it.size, set_h: set }, last) } else { p.lay(it.of, Room { w, h, set_w: set, set_h: it.size, tight: true }, last) }
+            let k = p.boxes[it.of.to_u64()]
+            let size = if row { k.h } else { k.w }
+            let free = cross - size - or_zero(it.over) - or_zero(it.under)
+            let off = if !is_set(it.over) && !is_set(it.under) { std.num.max(free / 2.0, 0.0) } else if !is_set(it.over) { std.num.max(free, 0.0) } else {
+                it.over + (match it.align { .Center => free / 2.0, .End => free, .Baseline => if row { base_line - it.over - std.num.max(k.base, 0.0) } else { 0.0 }, _ => 0.0 })
+            }
+            x += if is_set(it.before) { it.before } else { auto_share }
+            let (px, py) = if row { (x, cross_at + off) } else { (cross_at + off, x) }
+            p.boxes[it.of.to_u64()].x = left + px
+            p.boxes[it.of.to_u64()].y = top + py
+            if p.boxes[b.to_u64()].base < 0.0 && k.base >= 0.0 { p.boxes[b.to_u64()].base = top + py + k.base }
+            x += (if row { k.w } else { it.size }) + (if is_set(it.after) { it.after } else { auto_share }) + gap + step
+        }
+        cross_at += crosses[n] + cross_gap + between
+    }
+    if row { if lines == 1 && !st.wrap { crosses[0] } else { let sum = cross_gap * (lines - 1).to_f32(); for v in crosses { sum += v }; sum } } else { longest }
+}
+
+// ---- grid ----
+
+@derive(Copy)
+priv struct Cell { of: u32, column: i32, across: i32, row: i32, along: i32 }
+
+/// Turns a start and end as written into a place and a span, for lines that are known. -1 is anywhere.
+priv fn grid_place(start: i32, end: i32, lines: i32) -> (i32, i32) {
+    let s = if start < 0 { std.num.max(lines + 1 + start, 0) + 1 } else { start }
+    let e = if end < 0 { std.num.max(lines + 1 + end, 0) + 1 } else { end }
+    if s >= 1000 { return if e > 0 && e < 1000 { (std.num.max(e - 1 - (s - 1000), 0), s - 1000) } else { (-1, s - 1000) } }
+    if s == 0 { return if e >= 1000 { (-1, e - 1000) } else if e > 1 { (e - 2, 1) } else { (-1, 1) } }
+    if e >= 1000 { return (s - 1, e - 1000) }
+    if e == 0 { return (s - 1, 1) }
+    if e > s { (s - 1, e - s) } else if e < s { (e - 1, s - e) } else { (s - 1, 1) }
+}
+
+/// The tracks of a grid with the repeated ones written out as often as they fit.
+priv fn Site.spread_tracks(p: Site, which: u32, room: f32, gap: f32) -> Vec<Track> {
+    if which == 0 { return [] }
+    let t = p.styles.tracks[which.to_u64() - 1]
+    let out: Vec<Track> = []
+    let times: u64 = 1
+    if t.fill_to > t.fill_from && is_set(room) {
+        let (one, rest): (f32, f32) = (0.0, 0.0)
+        for i in 0..t.list.len() {
+            let v = p.styles.px(t.list[i].max, room)
+            if !is_set(v) { v = p.styles.px(t.list[i].min, room) }
+            if i >= t.fill_from && i < t.fill_to { one += std.num.max(or_zero(v), 1.0) + gap } else { rest += or_zero(v) + gap }
+        }
+        times = std.num.clamp(((room - rest + gap) / one + 0.001).to_i32(), 1, 300).to_u64()
+    }
+    for i in 0..t.fill_from { out.push(track_like(t.list[i])) }
+    for _ in 0..times { for i in t.fill_from..t.fill_to { out.push(track_like(t.list[i])) } }
+    for i in t.fill_to..t.list.len() { out.push(track_like(t.list[i])) }
+    out
+}
+priv fn track_like(t: Track) -> Track { Track { min: t.min, max: t.max, fr: t.fr } }
+
+/// Shares `room` among tracks. `needs` are what the cells want: the least and the most for each.
+priv fn Site.size_tracks(p: Site, tracks: Vec<Track>, wants: Vec<(f32, f32)>, room: f32, gap: f32, stretch: bool) -> Vec<f32> {
+    let n = tracks.len()
+    let out: Vec<f32> = []
+    let tops: Vec<f32> = []
+    let used = gap * (std.num.max(n, 1) - 1).to_f32()
+    let parts: f32 = 0.0
+    for i in 0..n {
+        let t = tracks[i]
+        let low = p.styles.px(t.min, if is_set(room) { room } else { 0.0 })
+        let high = p.styles.px(t.max, if is_set(room) { room } else { 0.0 })
+        if !is_set(low) { low = if t.min == .MaxContent { wants[i].1 } else { wants[i].0 } }
+        if t.fr > 0.0 { parts += t.fr; out.push(low); tops.push(low); continue }
+        if !is_set(high) { high = if t.max == .MinContent { wants[i].0 } else { wants[i].1 } }
+        out.push(low)
+        tops.push(std.num.max(high, low))
+    }
+    for i in 0..n { if tracks[i].fr == 0.0 { used += out[i] } }
+    if !is_set(room) {
+        // As much as they want. Parts keep their proportions.
+        let one: f32 = 0.0
+        for i in 0..n { if tracks[i].fr > 0.0 { one = std.num.max(one, std.num.max(wants[i].1, out[i]) / tracks[i].fr) } }
+        for i in 0..n { out[i] = if tracks[i].fr > 0.0 { one * tracks[i].fr } else { tops[i] } }
+        return out
+    }
+    // Tracks grow evenly up to what they want.
+    let floor: f32 = 0.0
+    for i in 0..n { if tracks[i].fr > 0.0 { floor += out[i] } }
+    let left = room - used - floor
+    for _ in 0..n + 1 {
+        let open: f32 = 0.0
+        for i in 0..n { if tracks[i].fr == 0.0 && out[i] < tops[i] - 0.01 { open += 1.0 } }
+        if open == 0.0 || left <= 0.01 { break }
+        let each = left / open
+        for i in 0..n { if tracks[i].fr == 0.0 && out[i] < tops[i] - 0.01 { let add = std.num.min(each, tops[i] - out[i]); out[i] += add; left -= add } }
+    }
+    if parts > 0.0 {
+        let share = left + floor
+        let total = parts
+        let fixed: Vec<bool> = Vec.filled<bool>(n, false)
+        for _ in 0..n + 1 {
+            // One that needs more than its part takes that, and the others share the rest.
+            let again = false
+            let one = std.num.max(share, 0.0) / std.num.max(total, 1.0)
+            for i in 0..n { if tracks[i].fr > 0.0 && !fixed[i] && out[i] > one * tracks[i].fr + 0.01 { fixed[i] = true; share -= out[i]; total -= tracks[i].fr; again = true; break } }
+            if !again { for i in 0..n { if tracks[i].fr > 0.0 && !fixed[i] { out[i] = one * tracks[i].fr } }; break }
+        }
+    } else if stretch && left > 0.0 {
+        let open: f32 = 0.0
+        for i in 0..n { if tracks[i].max == .Auto { open += 1.0 } }
+        if open > 0.0 { for i in 0..n { if tracks[i].max == .Auto { out[i] += left / open } } }
+    }
+    out
+}
+
+/// Raises what tracks want so that a cell across several of them fits.
+priv fn widen(mut wants: Vec<(f32, f32)>, tracks: Vec<Track>, at: u64, n: u64, low: f32, high: f32, gap: f32) {
+    if n == 1 { wants[at].0 = std.num.max(wants[at].0, low); wants[at].1 = std.num.max(wants[at].1, high); return }
+    let (l, h) = (low - gap * (n - 1).to_f32(), high - gap * (n - 1).to_f32())
+    let open: f32 = 0.0
+    for i in at..at + n { l -= wants[i].0; h -= wants[i].1; if tracks[i].max == .Auto || tracks[i].fr > 0.0 { open += 1.0 } }
+    if open == 0.0 { return }
+    for i in at..at + n { if tracks[i].max == .Auto || tracks[i].fr > 0.0 { wants[i].0 += std.num.max(l, 0.0) / open; wants[i].1 += std.num.max(h, 0.0) / open } }
+}
+
+priv fn Site.named_line(p: Site, which: u32, name: str) -> i32 {
+    if which != 0 { for (n, i) in p.styles.tracks[which.to_u64() - 1].names { if n == name { return i } } }
+    0
+}
+
+priv fn Site.lay_grid(mut p: Site, b: u32, w: f32, h: f32, least: f32, st: Style, e: Edges, last: bool) -> f32 needs { std.sys.Fs } {
+    let (left, top) = (e.border[3] + e.padding[3], e.border[0] + e.padding[0])
+    let (cg, rg) = (or_zero(p.styles.px(st.column_gap, w)), or_zero(p.styles.px(st.row_gap, or_zero(h))))
+    let columns = p.spread_tracks(st.columns, w, cg)
+    let rows = p.spread_tracks(st.rows, h, rg)
+    let cells: Vec<Cell> = []
+    let (known_c, known_r) = (columns.len().to_i32(), rows.len().to_i32())
+    let wide = known_c
+    let orders: Vec<(i32, u32)> = []
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        if k.out { p.boxes[c.to_u64()].x = left; p.boxes[c.to_u64()].y = top } else { orders.push((p.style_of(c).order, c)) }
+        c = k.next
+    }
+    orders.sort_by({ (a: (i32, u32), z: (i32, u32)) -> Ordering => if a.0 == z.0 { a.1.cmp(z.1) } else { a.0.cmp(z.0) } })
+    for (_, c) in orders {
+        let ks = p.styles.list[p.boxes[c.to_u64()].style.to_u64()]
+        let (column, across) = grid_place(ks.cell[0], ks.cell[1], known_c)
+        let (row, along) = grid_place(ks.cell[2], ks.cell[3], known_r)
+        if ks.area != 0 {
+            let name = p.styles.texts[ks.area.to_u64() - 1].clone()
+            let hit = false
+            if st.areas != 0 { for a in p.styles.areas[st.areas.to_u64() - 1] { if a.name == name { column = a.left - 1; across = a.right - a.left; row = a.top - 1; along = a.bottom - a.top; hit = true } } }
+            if !hit { let l = p.named_line(st.columns, name); if l > 0 { column = l - 1 } }
+        }
+        if across > 200 { across = 200 }
+        if along > 200 { along = 200 }
+        if column >= 0 { wide = std.num.max(wide, column + across) } else { wide = std.num.max(wide, across) }
+        cells.push(Cell { of: c, column, across, row, along })
+    }
+    if st.areas != 0 { for a in p.styles.areas[st.areas.to_u64() - 1] { wide = std.num.max(wide, a.right - 1) } }
+    if st.flow_columns && st.columns == 0 { wide = std.num.max(wide, cells.len().to_i32()) }
+    wide = std.num.clamp(wide, 1, 1000)
+    let more = p.spread_tracks(st.auto_columns, NAN, 0.0)
+    while columns.len() < wide.to_u64() { columns.push(if more.is_empty() { Track { min: .Auto, max: .Auto, fr: 0.0 } } else { track_like(more[(columns.len() - known_c.to_u64()) % more.len()]) }) }
+    // Cells with a place of their own come first, the others fill what is free.
+    let taken: Vec<bool> = []
+    let width = wide.to_u64()
+    for i in 0..cells.len() { let q = cells[i]; if q.row >= 0 && q.column >= 0 { mark(mut taken, width, q) } }
+    let (cx, cy): (i32, i32) = (0, 0)
+    for i in 0..cells.len() {
+        let q = cells[i]
+        if q.row >= 0 && q.column >= 0 { continue }
+        if q.row >= 0 {
+            q.column = 0
+            while q.column + q.across < wide && !is_free(taken, width, q) { q.column += 1 }
+        } else if q.column >= 0 {
+            q.row = if q.column < cx { cy + 1 } else { cy }
+            while !is_free(taken, width, q) { q.row += 1 }
+            cy = q.row
+            cx = q.column + q.across
+        } else {
+            q.row = cy
+            q.column = cx
+            while true {
+                if q.column + q.across > wide { q.column = 0; q.row += 1 }
+                if is_free(taken, width, q) { break }
+                q.column += 1
+            }
+            cy = q.row
+            cx = q.column + q.across
+        }
+        mark(mut taken, width, q)
+        cells[i] = q
+    }
+    let count = std.num.max(taken.len() / width, rows.len())
+    let extra = p.spread_tracks(st.auto_rows, NAN, 0.0)
+    while rows.len() < count { rows.push(if extra.is_empty() { Track { min: .Auto, max: .Auto, fr: 0.0 } } else { track_like(extra[(rows.len() - known_r.to_u64()) % extra.len()]) }) }
+    // Columns: what the cells want, single ones first.
+    let wants: Vec<(f32, f32)> = Vec.filled<(f32, f32)>(width, (0.0, 0.0))
+    for pass in 0..2 {
+        for q in cells {
+            if (q.across == 1) != (pass == 0) { continue }
+            let (at, n) = (std.num.max(q.column, 0).to_u64(), q.across.to_u64())
+            if at + n > width { continue }
+            let plain = true
+            for t in at..at + n { if !is_set(p.styles.px(columns[t].min, w)) || !is_set(p.styles.px(columns[t].max, w)) && columns[t].fr == 0.0 { plain = false } }
+            if plain { continue }
+            let m = p.edges(q.of, w)
+            let side = or_zero(m.margin[1]) + or_zero(m.margin[3])
+            let (l, g) = p.spans(q.of)
+            widen(mut wants, columns, at, n, l + side, g + side, cg)
+        }
+    }
+    let ways = if st.justify == .Normal || st.justify == .Stretch { true } else { false }
+    let ws = p.size_tracks(columns, wants, w, cg, ways)
+    // Rows: how high each cell gets at its width.
+    let tall: Vec<(f32, f32)> = Vec.filled<(f32, f32)>(rows.len(), (0.0, 0.0))
+    for pass in 0..2 {
+        for q in cells {
+            if (q.along == 1) != (pass == 0) { continue }
+            let cell_w = span_of(ws, q.column, q.across, cg)
+            let m = p.edges(q.of, cell_w)
+            p.lay_cell(q.of, cell_w, NAN, st, false)
+            let high = p.boxes[q.of.to_u64()].h + or_zero(m.margin[0]) + or_zero(m.margin[2])
+            widen(mut tall, rows, q.row.to_u64(), q.along.to_u64(), high, high, rg)
+        }
+    }
+    let grow_rows = st.lines == .Normal || st.lines == .Stretch
+    let hs = p.size_tracks(rows, tall, h, rg, grow_rows)
+    let sum = rg * (std.num.max(hs.len(), 1) - 1).to_f32()
+    for v in hs { sum += v }
+    if !is_set(h) && least > sum && !hs.is_empty() { hs = p.size_tracks(rows, tall, least, rg, grow_rows); sum = least }
+    let (x0, x_step) = share_out(st.justify, w - span_of(ws, 0, wide, cg), width)
+    let (y0, y_step) = if is_set(h) { share_out(st.lines, h - sum, hs.len()) } else { (0.0f32, 0.0f32) }
+    for q in cells {
+        let (cell_w, cell_h) = (span_of(ws, q.column, q.across, cg), span_of(hs, q.row, q.along, rg))
+        p.lay_cell(q.of, cell_w, cell_h, st, last)
+        let ks = p.styles.list[p.boxes[q.of.to_u64()].style.to_u64()]
+        let k = p.boxes[q.of.to_u64()]
+        let m = p.edges(q.of, cell_w)
+        let x = place_in(cell_w - k.w, m.margin[3], m.margin[1], if ks.justify_own == .Auto { st.justify_items } else { ks.justify_own })
+        let y = place_in(cell_h - k.h, m.margin[0], m.margin[2], if ks.own == .Auto { st.items } else { ks.own })
+        let cell_x = x0 + (if q.column > 0 { span_of(ws, 0, q.column, cg) + cg } else { 0.0 }) + x_step * q.column.to_f32()
+        let cell_y = y0 + (if q.row > 0 { span_of(hs, 0, q.row, rg) + rg } else { 0.0 }) + y_step * q.row.to_f32()
+        p.boxes[q.of.to_u64()].x = left + cell_x + x
+        p.boxes[q.of.to_u64()].y = top + cell_y + y
+        if p.boxes[b.to_u64()].base < 0.0 && k.base >= 0.0 { p.boxes[b.to_u64()].base = top + cell_y + y + k.base }
+    }
+    sum
+}
+
+/// Where something goes in a cell with `spare` room around it.
+priv fn place_in(spare: f32, before: f32, after: f32, how: Align) -> f32 {
+    if !is_set(before) && !is_set(after) { return std.num.max(spare / 2.0, 0.0) }
+    if !is_set(before) { return std.num.max(spare - after, 0.0) }
+    match how { .Center => before + (spare - before - or_zero(after)) / 2.0, .End => spare - or_zero(after), _ => before }
+}
+
+priv fn Site.lay_cell(mut p: Site, c: u32, w: f32, h: f32, st: Style, last: bool) needs { std.sys.Fs } {
+    let k = p.boxes[c.to_u64()]
+    let ks = p.styles.list[k.style.to_u64()]
+    let m = p.edges(c, w)
+    let across = if ks.justify_own == .Auto { st.justify_items } else { ks.justify_own }
+    let along = if ks.own == .Auto { st.items } else { ks.own }
+    let fills = (across == .Normal || across == .Stretch) && k.inside != .Replaced && is_set(m.margin[1]) && is_set(m.margin[3])
+    let set_h = if is_set(h) && (along == .Normal || along == .Stretch) && k.inside != .Replaced && ks.height == .Auto && ks.aspect == 0.0 && is_set(m.margin[0]) && is_set(m.margin[2]) { p.bounded(ks, std.num.max(h - m.margin[0] - m.margin[2], 0.0), false, h, m.along()) } else { NAN }
+    p.lay(c, Room { w, h, set_h, tight: !fills }, last)
+}
+
+priv fn span_of(sizes: Vec<f32>, at: i32, n: i32, gap: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in std.num.max(at, 0)..at + n { if i.to_u64() < sizes.len() { sum += sizes[i.to_u64()] + (if i > at { gap } else { 0.0 }) } }
+    sum
+}
+priv fn is_free(taken: Vec<bool>, width: u64, q: Cell) -> bool {
+    for y in q.row..q.row + q.along { for x in q.column..q.column + q.across {
+        let i = y.to_u64() * width + x.to_u64()
+        if x.to_u64() < width && i < taken.len() { if taken[i] { return false } }
+    } }
+    true
+}
+priv fn mark(mut taken: Vec<bool>, width: u64, q: Cell) {
+    let need = std.num.min((q.row + q.along).to_u64(), 20000) * width
+    while taken.len() < need { taken.push(false) }
+    for y in q.row..q.row + q.along { for x in q.column..q.column + q.across { let i = y.to_u64() * width + x.to_u64(); if x.to_u64() < width && i < taken.len() { taken[i] = true } } }
+}
+
+// ---- tables ----
+
+@derive(Copy)
+priv struct TableCell { of: u32, row: u32, column: u32, across: u32, along: u32 }
+priv struct TableShape { cells: Vec<TableCell> = [], rows: Vec<u32> = [], groups: Vec<u32> = [], captions: Vec<u32> = [], width: u32 = 0 }
+
+priv fn Site.table_shape(p: Site, b: u32) -> TableShape {
+    let t = TableShape {}
+    // Which columns are taken by cells from above, and for how many rows.
+    let below: Vec<u32> = []
+    let queue: Vec<(u32, bool)> = []
+    let loose = false
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        let how = p.style_of(c).display
+        if k.out { c = k.next; continue }
+        if how == .Caption { t.captions.push(c) } else if how == .RowGroup {
+            t.groups.push(c)
+            let r = k.first
+            while r != 0 { queue.push((r, true)); r = p.boxes[r.to_u64()].next }
+        } else if how == .Row { queue.push((c, true)); loose = false } else {
+            // Cells without a row form one.
+            queue.push((c, !loose))
+            loose = true
+        }
+        c = k.next
+    }
+    for (r, new_row) in queue {
+        let is_row = p.style_of(r).display == .Row
+        if new_row { t.rows.push(if is_row { r } else { 0 }); for i in 0..below.len() { if below[i] > 0 { below[i] -= 1 } } }
+        let row = (t.rows.len() - 1).to_u32()
+        let c = if is_row { p.boxes[r.to_u64()].first } else { r }
+        let column: u32 = 0
+        if !is_row { for q in t.cells { if q.row == row { column = std.num.max(column, q.column + q.across) } } }
+        while c != 0 {
+            let k = p.boxes[c.to_u64()]
+            if !k.out {
+                while column.to_u64() < below.len() && below[column.to_u64()] > 0 { column += 1 }
+                let across = std.num.clamp(or_zero(number_attr(p.dom, k.node, "colspan")).to_i32(), 1, 200).to_u32()
+                let along = std.num.clamp(or_zero(number_attr(p.dom, k.node, "rowspan")).to_i32(), 1, 2000).to_u32()
+                t.cells.push(TableCell { of: c, row, column, across, along })
+                while below.len() < (column + across).to_u64() { below.push(0) }
+                for i in column..column + across { below[i.to_u64()] = along }
+                column += across
+                t.width = std.num.max(t.width, column)
+            }
+            if !is_row { break }
+            c = k.next
+        }
+    }
+    t
+}
+
+priv fn Site.column_wants(mut p: Site, t: TableShape) -> Vec<(f32, f32, f32)> needs { std.sys.Fs } {
+    // The least, the most, and a share in percent for each column.
+    let out: Vec<(f32, f32, f32)> = Vec.filled<(f32, f32, f32)>(t.width.to_u64(), (0.0, 0.0, 0.0))
+    for pass in 0..2 {
+        for q in t.cells {
+            if (q.across == 1) != (pass == 0) { continue }
+            let (l, h) = p.spans(q.of)
+            let st = p.style_of(q.of)
+            let at = q.column.to_u64()
+            if pass == 0 {
+                if st.width is .Pct { v } { out[at].2 = std.num.max(out[at].2, v) }
+                out[at].0 = std.num.max(out[at].0, l)
+                out[at].1 = std.num.max(out[at].1, h)
+            } else {
+                let (sl, sh): (f32, f32) = (0.0, 0.0)
+                let n = q.across.to_u64()
+                for i in at..at + n { sl += out[i].0; sh += out[i].1 }
+                for i in at..at + n {
+                    let part = if sh > 0.0 { out[i].1 / sh } else { 1.0 / n.to_f32() }
+                    if l > sl { out[i].0 += (l - sl) * part }
+                    if h > sh { out[i].1 += (h - sh) * part }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn Site.table_spans(mut p: Site, b: u32) -> (f32, f32) needs { std.sys.Fs } {
+    let t = p.table_shape(b)
+    let gap = if p.style_of(b).collapse { 0.0 } else { p.style_of(b).gap_cells }
+    let (l, h) = (gap * (t.width + 1).to_f32(), gap * (t.width + 1).to_f32())
+    for (a, z, _) in p.column_wants(t) { l += a; h += z }
+    (l, h)
+}
+
+priv fn Site.lay_table(mut p: Site, b: u32, w: f32, h: f32, st: Style, e: Edges, last: bool) -> f32 needs { std.sys.Fs } {
+    let (left, top) = (e.border[3] + e.padding[3], e.border[0] + e.padding[0])
+    let t = p.table_shape(b)
+    let gap = if st.collapse { 0.0 } else { st.gap_cells }
+    let wants = p.column_wants(t)
+    let n = wants.len()
+    let room = w - gap * (n + 1).to_f32()
+    // Shares in percent first, then everyone's least, then the rest by what each wants.
+    let ws: Vec<f32> = []
+    let (low, high): (f32, f32) = (0.0, 0.0)
+    for (l, m, share) in wants { let v = if share > 0.0 { std.num.max(room * share / 100.0, l) } else { l }; ws.push(v); low += v; high += if share > 0.0 { 0.0 } else { std.num.max(m - l, 0.0) } }
+    let spare = room - low
+    if spare > 0.0 {
+        let part = if high > 0.0 { std.num.min(spare / high, 1.0) } else { 0.0 }
+        for i in 0..n { if wants[i].2 == 0.0 { ws[i] += std.num.max(wants[i].1 - wants[i].0, 0.0) * part } }
+        let sum: f32 = 0.0
+        for v in ws { sum += v }
+        if sum < room && sum > 0.0 { for i in 0..n { ws[i] *= room / sum } }
+    } else if spare < 0.0 { p.boxes[b.to_u64()].w = low + gap * (n + 1).to_f32() + e.across() }
+    let y: f32 = 0.0
+    for c in t.captions { p.lay(c, Room { w }, last); p.boxes[c.to_u64()].x = left; p.boxes[c.to_u64()].y = top + y; y += p.boxes[c.to_u64()].h }
+    // How high the rows are.
+    let hs: Vec<f32> = Vec.filled<f32>(t.rows.len(), 0.0)
+    for i in 0..t.rows.len() { if t.rows[i] != 0 { hs[i] = or_zero(p.styles.px(p.style_of(t.rows[i]).height, NAN)) } }
+    for pass in 0..2 {
+        for q in t.cells {
+            if (q.along == 1) != (pass == 0) { continue }
+            p.lay(q.of, Room { w: span_of(ws, q.column.to_i32(), q.across.to_i32(), gap), set_w: span_of(ws, q.column.to_i32(), q.across.to_i32(), gap) }, false)
+            let tall = p.boxes[q.of.to_u64()].h
+            let at = q.row.to_u64()
+            let end = std.num.min(at + q.along.to_u64(), hs.len())
+            let have = span_of(hs, at.to_i32(), (end - at).to_i32(), gap)
+            if tall > have { hs[end - 1] += tall - have }
+        }
+    }
+    let whole = gap * (hs.len() + 1).to_f32()
+    for v in hs { whole += v }
+    if is_set(h) && h - y > whole && !hs.is_empty() { let more = (h - y - whole) / hs.len().to_f32(); for i in 0..hs.len() { hs[i] += more } }
+    let tops: Vec<f32> = []
+    y += gap
+    for v in hs { tops.push(y); y += v + gap }
+    for q in t.cells {
+        let cell_w = span_of(ws, q.column.to_i32(), q.across.to_i32(), gap)
+        let at = q.row.to_u64()
+        let cell_h = span_of(hs, at.to_i32(), q.along.to_i32(), gap)
+        // Its own height first, to know how far the content moves down.
+        p.lay(q.of, Room { w: cell_w, set_w: cell_w }, false)
+        let own = p.boxes[q.of.to_u64()].h
+        p.lay(q.of, Room { w: cell_w, set_w: cell_w, set_h: cell_h }, last)
+        let down = match p.style_of(q.of).vertical { .Middle => (cell_h - own) / 2.0, .Bottom => cell_h - own, _ => 0.0 }
+        if down > 0.5 && last { p.push_down(q.of, down) }
+        let x = left + gap + (if q.column > 0 { span_of(ws, 0, q.column.to_i32(), gap) + gap } else { 0.0 })
+        // Rows and groups are boxes too, so the cell stands within them.
+        let r = t.rows[at]
+        p.boxes[q.of.to_u64()].x = if r != 0 { x - left } else { x }
+        p.boxes[q.of.to_u64()].y = if r != 0 { 0.0 } else { top + tops[at] }
+        if p.boxes[b.to_u64()].base < 0.0 && p.boxes[q.of.to_u64()].base >= 0.0 { p.boxes[b.to_u64()].base = top + tops[at] + p.boxes[q.of.to_u64()].base }
+    }
+    for g in t.groups { p.boxes[g.to_u64()].x = left; p.boxes[g.to_u64()].y = -1.0; p.boxes[g.to_u64()].w = w; p.boxes[g.to_u64()].h = 0.0 }
+    for i in 0..t.rows.len() {
+        let r = t.rows[i]
+        if r == 0 { continue }
+        let above = p.boxes[r.to_u64()].parent
+        p.boxes[r.to_u64()].w = w
+        p.boxes[r.to_u64()].h = hs[i]
+        if above == b { p.boxes[r.to_u64()].x = left; p.boxes[r.to_u64()].y = top + tops[i] } else {
+            if p.boxes[above.to_u64()].y < 0.0 { p.boxes[above.to_u64()].y = top + tops[i] }
+            p.boxes[r.to_u64()].x = 0.0
+            p.boxes[r.to_u64()].y = top + tops[i] - p.boxes[above.to_u64()].y
+            p.boxes[above.to_u64()].h = p.boxes[r.to_u64()].y + hs[i]
+        }
+    }
+    y
+}
+
+/// Moves what a cell holds down.
+priv fn Site.push_down(mut p: Site, b: u32, by: f32) {
+    let k = p.boxes[b.to_u64()]
+    if k.pieces_end > k.pieces { for i in k.pieces.to_u64()..k.pieces_end.to_u64() { p.pieces[i].y += by } }
+    p.move_kids(b, by)
+    p.boxes[b.to_u64()].key = 0
+}
+priv fn Site.move_kids(mut p: Site, b: u32, by: f32) {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        // Pictures inside an inline element stand in the lines of the block.
+        if p.boxes[c.to_u64()].inside == .Inline && p.boxes[c.to_u64()].level == 2 { p.move_kids(c, by) } else { p.boxes[c.to_u64()].y += by }
+        c = p.boxes[c.to_u64()].next
+    }
+}
+
+// ---- the whole page ----
+
+/// Works out all styles and places again.
+pub fn Site.arrange(mut p: Site) needs { std.sys.Fs } {
+    p.sheet.width = p.width
+    p.sheet.height = p.height
+    p.dom.flatten()
+    p.styles = style_page(p.dom, mut p.sheet)
+    p.build()
+    p.floats = []
+    p.float_x = 0.0
+    p.float_y = 0.0
+    let (w, h) = (p.width, p.height)
+    p.lay(1, Room { w, h, set_w: w }, true)
+    p.boxes[1].h = std.num.max(p.boxes[1].h, h)
+    for i in 2..p.boxes.len() { if p.boxes[i].out { p.lay_apart(i.to_u32()) } }
+    p.measured = Map.new<u64, Measured>()
+    p.place()
+}
+
+/// Where a box is, counted from the start of the page, before any scrolling.
+priv fn Site.origin(p: Site, b: u32) -> (f32, f32) {
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let i = b
+    while i != 0 {
+        let k = p.boxes[i.to_u64()]
+        x += k.x
+        y += k.y
+        // What is fixed to the window starts over.
+        if k.out && p.style_of(i).position == .Fixed { break }
+        i = k.parent
+    }
+    (x, y)
+}
+
+/// Lays out a box that is placed by `top`, `left` and so on.
+priv fn Site.lay_apart(mut p: Site, b: u32) needs { std.sys.Fs } {
+    let st = p.styles.list[p.boxes[b.to_u64()].style.to_u64()]
+    let parent = p.boxes[b.to_u64()].parent
+    let (px, py) = p.origin(parent)
+    // The box it is placed in, without its borders.
+    let (x, y, w, h): (f32, f32, f32, f32) = (0.0, 0.0, p.width, p.height)
+    if st.position != .Fixed {
+        let a = parent
+        while a > 1 {
+            let k = p.style_of(a)
+            if k.position != .Static || k.shift_x != (Len.Px { v: 0.0 }) || k.shift_y != (Len.Px { v: 0.0 }) { break }
+            a = p.boxes[a.to_u64()].parent
+        }
+        if a > 1 {
+            let k = p.boxes[a.to_u64()]
+            let (ox, oy) = p.origin(a)
+            if k.inside == .Inline {
+                let (fx, fy, fw, fh) = p.piece_rect(a)
+                x = ox + fx
+                y = oy + fy
+                w = fw
+                h = fh
+            } else {
+                let e = p.edges(a, k.around)
+                x = ox + e.border[3]
+                y = oy + e.border[0]
+                w = k.w - e.border[1] - e.border[3]
+                h = k.h - e.border[0] - e.border[2]
+            }
+        }
+    }
+    let e = p.edges(b, w)
+    let (t, r, d, l) = (p.styles.px(st.inset[0], h), p.styles.px(st.inset[1], w), p.styles.px(st.inset[2], h), p.styles.px(st.inset[3], w))
+    let (mt, mr, mb, ml) = (e.margin[0], e.margin[1], e.margin[2], e.margin[3])
+    let replaced = p.boxes[b.to_u64()].inside == .Replaced
+    let room = Room { w: std.num.max(w - or_zero(l) - or_zero(r), 0.0), h, tight: true }
+    // Percentages count from the whole width, though the room may be less.
+    let asked = p.wanted(st, st.width, w, e.across())
+    if is_set(asked) { room.set_w = p.bounded(st, asked, true, w, e.across()) } else if is_set(l) && is_set(r) && !replaced && st.width == .Auto && st.aspect == 0.0 { room.set_w = p.bounded(st, std.num.max(room.w - or_zero(ml) - or_zero(mr), 0.0), true, w, e.across()) }
+    let asked_h = p.wanted(st, st.height, h, e.along())
+    if is_set(asked_h) { room.set_h = p.bounded(st, asked_h, false, h, e.along()) } else if is_set(t) && is_set(d) && !replaced && st.height == .Auto && st.aspect == 0.0 { room.set_h = p.bounded(st, std.num.max(h - t - d - or_zero(mt) - or_zero(mb), 0.0), false, h, e.along()) }
+    let (sx, sy) = (p.boxes[b.to_u64()].x, p.boxes[b.to_u64()].y)
+    let flex = p.boxes[parent.to_u64()].inside == .Flex
+    p.boxes[b.to_u64()].key = 0
+    p.lay(b, room, true)
+    let k = p.boxes[b.to_u64()]
+    let nx = if is_set(l) && is_set(r) && !is_set(ml) && !is_set(mr) { x + l + std.num.max((w - l - r - k.w) / 2.0, 0.0) } else if is_set(l) { x + l + or_zero(ml) } else if is_set(r) { x + w - r - k.w - or_zero(mr) } else {
+        let up = p.style_of(parent)
+        let spare = p.boxes[parent.to_u64()].w - sx * 2.0 - k.w
+        px + sx + or_zero(ml) + (if flex && !up.column && up.justify == .Center || flex && up.column && up.items == .Center { spare / 2.0 } else { 0.0 })
+    }
+    let ny = if is_set(t) && is_set(d) && !is_set(mt) && !is_set(mb) { y + t + std.num.max((h - t - d - k.h) / 2.0, 0.0) } else if is_set(t) { y + t + or_zero(mt) } else if is_set(d) { y + h - d - k.h - or_zero(mb) } else {
+        let up = p.style_of(parent)
+        let spare = p.boxes[parent.to_u64()].h - sy * 2.0 - k.h
+        py + sy + or_zero(mt) + (if flex && !up.column && up.items == .Center { spare / 2.0 } else { 0.0 })
+    }
+    if st.position == .Fixed { p.boxes[b.to_u64()].x = nx; p.boxes[b.to_u64()].y = ny } else { p.boxes[b.to_u64()].x = nx - px; p.boxes[b.to_u64()].y = ny - py }
+}
+
+/// The rectangle around all pieces of an inline element, from the start of its block.
+pub fn Site.piece_rect(p: Site, b: u32) -> (f32, f32, f32, f32) {
+    let c = p.boxes[b.to_u64()].parent
+    while c > 0 && p.boxes[c.to_u64()].inside != .Lines { c = p.boxes[c.to_u64()].parent }
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1000000.0, 1000000.0, -1000000.0, -1000000.0)
+    let k = p.boxes[c.to_u64()]
+    for i in k.pieces.to_u64()..k.pieces_end.to_u64() {
+        let q = p.pieces[i]
+        if q.of != b {
+            // An element without letters of its own has the height of what is in it.
+            let up = p.boxes[q.of.to_u64()].parent
+            let within = false
+            while up > 0 && p.boxes[up.to_u64()].inside == .Inline { if up == b { within = true }; up = p.boxes[up.to_u64()].parent }
+            if !within { continue }
+        } else if q.h == 0.0 { x0 = std.num.min(x0, q.x); x1 = std.num.max(x1, q.x + q.w); continue }
+        x0 = std.num.min(x0, q.x)
+        y0 = std.num.min(y0, q.y)
+        x1 = std.num.max(x1, q.x + q.w)
+        y1 = std.num.max(y1, q.y + q.h)
+    }
+    // Pictures stand in it without a piece.
+    let n = p.boxes[b.to_u64()].first
+    while n != 0 {
+        let j = p.boxes[n.to_u64()]
+        if j.inside != .Text && j.inside != .Inline && j.inside != .Break && !j.out { x0 = std.num.min(x0, j.x); y0 = std.num.min(y0, j.y); x1 = std.num.max(x1, j.x + j.w); y1 = std.num.max(y1, j.y + j.h) }
+        n = j.next
+    }
+    if x1 < x0 || y1 < y0 { return (0.0, 0.0, 0.0, 0.0) }
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Works out where every box is on the page, after a new layout or after scrolling.
+pub fn Site.place(mut p: Site) {
+    p.long = 0.0
+    p.scroll = std.num.max(p.scroll, 0.0)
+    let deep: f32 = 0.0
+    p.place_kids(1, 0.0, 0.0, mut deep)
+    p.long = std.num.max(deep, p.height)
+}
+
+/// `deep` is how far down things reach.
+priv fn Site.place_kids(mut p: Site, b: u32, dx: f32, dy: f32, mut deep: f32) {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        let st = p.styles.list[k.style.to_u64()]
+        let (x, y) = (dx + k.x, dy + k.y)
+        let loose = k.inside != .Text
+        if loose {
+            if k.out && st.position == .Fixed { x = k.x; y = k.y + p.scroll }
+            if st.position == .Relative {
+                let (l, r, t, d) = (p.styles.px(st.inset[3], k.around), p.styles.px(st.inset[1], k.around), p.styles.px(st.inset[0], NAN), p.styles.px(st.inset[2], NAN))
+                x += if is_set(l) { l } else { 0.0 - or_zero(r) }
+                y += if is_set(t) { t } else { 0.0 - or_zero(d) }
+            }
+            if st.position == .Sticky {
+                let t = p.styles.px(st.inset[0], p.height)
+                let up = p.boxes[b.to_u64()]
+                if is_set(t) { y = std.num.max(y, std.num.min(p.scroll + t, dy + up.h - k.h)) }
+            }
+            x += or_zero(p.styles.px(st.shift_x, k.w))
+            y += or_zero(p.styles.px(st.shift_y, k.h))
+        }
+        p.boxes[c.to_u64()].ax = x
+        p.boxes[c.to_u64()].ay = y
+        let clips = st.flow_y != .Visible && loose && k.inside != .Inline
+        if clips {
+            let inner: f32 = 0.0
+            let by: f32 = 0.0
+            if k.node != 0 && k.made == 0 { if p.dom.scrolls.lookup(k.node) is .Some(s) { by = s } }
+            p.place_kids(c, x, y - by, mut inner)
+            if inner + by > y + k.h + 1.0 { p.scroll_heights.insert(c, inner + by - y) } else if by != 0.0 { p.dom.scrolls.insert(k.node, 0.0) }
+        } else if k.first != 0 {
+            if k.out && st.position == .Fixed { let own: f32 = 0.0; p.place_kids(c, x, y, mut own) } else { p.place_kids(c, x, y, mut deep) }
+        }
+        if !(k.out && st.position == .Fixed) && k.inside != .Text && k.inside != .Inline && st.visible { deep = std.num.max(deep, y + k.h) }
+        c = k.next
+    }
+    // Lines may reach further than their block.
+    let k = p.boxes[b.to_u64()]
+    if k.pieces_end > k.pieces { let q = p.pieces[k.pieces_end.to_u64() - 1]; deep = std.num.max(deep, dy + q.y + q.h) }
+}
+
+/// The rectangle of an element on the page, or nothing if it doesn't show.
+pub fn Site.rect_of(p: Site, n: u32) -> Option<(f32, f32, f32, f32)> {
+    if n.to_u64() >= p.box_of.len() { return .None }
+    let b = p.box_of[n.to_u64()]
+    if b == 0 { return .None }
+    let k = p.boxes[b.to_u64()]
+    if k.inside == .Inline || k.inside == .Text || k.inside == .Break {
+        let (x, y, w, h) = p.piece_rect(b)
+        return .Some((k.ax + x, k.ay + y, w, h))
+    }
+    .Some((k.ax, k.ay, k.w, k.h))
+}

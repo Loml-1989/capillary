@@ -1,0 +1,28 @@
+namespace capillary
+
+/// How much of its box a letter covers, in percent.
+priv fn share_of(mut f: Fonts, c: u32) -> u64 needs { std.sys.Fs } {
+    let g = f.find(slot_of(.Sans, false, false), c)
+    if g & 0xFFFFFF == 0 { return 0 }
+    let .Some(p) = f.picture((g >> 24).to_u8(), g & 0xFFFFFF, 40.0, 0) else { return 0 }
+    let sum: u64 = 0
+    for i in 0..(p.w * p.h).to_u64() { sum += f.pixels[p.at + i].to_u64() }
+    sum * 100 / 255 / (p.w * p.h).to_u64()
+}
+
+test "letters have widths and pictures" {
+    provide { std.sys.SystemFs } {
+        let f = Fonts.open()
+        defer f.close()
+        let slot = slot_of(.Sans, false, false)
+        let m = f.advance(slot, 0x6D)
+        assert m > 0.7 && m < 1.0
+        assert f.advance(slot, 0x69) < 0.35
+        let (l, sun, arrow) = (share_of(mut f, 0x6C), share_of(mut f, 0x65E5), share_of(mut f, 0x2192))
+        assert l > 30 && l < 90
+        assert sun > 10 && sun < 90
+        assert arrow > 5 && arrow < 90
+        let e = f.find(slot, 0x1F600)
+        assert (e >> 24).to_u8() == EMOJI && f.emoji(e & 0xFFFFFF).len() > 100
+    }
+}

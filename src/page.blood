@@ -1,0 +1,663 @@
+/// Turns HTML into the text of a page, with a number for everything an agent can click or fill.
+///
+/// The HTML is read once from start to end. No tree of it is ever built, so a page costs little more
+/// memory than its text.
+namespace capillary
+
+@derive(Copy)
+pub enum FieldKind { Text, Password, Check, Radio, Select, Submit, Hidden, Unsupported }
+
+/// One control of a form.
+pub struct Field {
+    pub kind: FieldKind,
+    pub name: str,
+    pub value: str,
+    /// Whether a check box or radio button is chosen.
+    pub on: bool = false,
+    /// The form it belongs to, as an index into `Page.forms`.
+    pub form: Option<u64> = .None,
+    /// What a select offers: the value to send and the words to show.
+    pub options: Vec<(str, str)> = [],
+}
+
+pub struct Form { pub action: str, pub post: bool, pub id: str }
+
+/// What a number on the page stands for.
+pub enum Ref { Link { href: str }, Control { field: u64 } }
+
+/// The mark of a page's element that has none.
+pub const NO_MARK: u64 = std.u64.MAX
+
+pub struct Page {
+    pub title: str = "",
+    pub text: str = "",
+    /// Number 1 is the first of these.
+    pub refs: Vec<Ref> = [],
+    /// For each of `refs`, which element of the window's page it is.
+    pub marks: Vec<u64> = [],
+    pub forms: Vec<Form> = [],
+    pub fields: Vec<Field> = [],
+    /// The address that `<base>` gives for relative links, or nothing.
+    pub base: str = "",
+    pub has_scripts: bool = false,
+}
+
+/// How many hidden elements without an end tag to look for, so that a hostile page can't make the
+/// reader search its rest over and over.
+priv const MAX_LOST_ENDS: u64 = 50
+/// How many choices of a select to show.
+priv const SHOWN_OPTIONS: u64 = 20
+
+/// Writes text with the white space of a page: runs of it shrink to one space or line break.
+priv struct Writer {
+    out: std.bytes.Bytes,
+    space: bool = false,
+    breaks: u64 = 0,
+    /// Goes in front of the next words, such as the dash of a list item.
+    prefix: str = "",
+    /// The next words are in a new table cell.
+    gap: bool = false,
+    /// Something was opened that needs no space after it.
+    tight: bool = true,
+    pre: bool = false,
+    /// Inside a link or button, where lines don't break.
+    inside: bool = false,
+    muted: bool = false,
+}
+
+priv fn Writer.break_line(mut w: Writer, count: u64) {
+    if w.muted || !w.prefix.is_empty() { return }
+    if w.inside { w.space = true } else if count > w.breaks { w.breaks = count }
+}
+
+/// Writes the white space and the prefix that are due.
+priv fn Writer.settle(mut w: Writer) {
+    if w.out.len() > 0 {
+        if w.breaks > 0 {
+            for _ in 0..w.breaks { w.out.push_byte('\n') }
+        } else if w.gap {
+            w.out.push_str(" | ")
+        } else if w.space && !w.tight {
+            w.out.push_byte(' ')
+        }
+    }
+    if !w.prefix.is_empty() {
+        w.out.push_str(w.prefix)
+        w.prefix = ""
+    }
+    w.breaks = 0
+    w.space = false
+    w.gap = false
+    w.tight = false
+}
+
+/// Writes words whose character references are decoded already.
+priv fn Writer.words(mut w: Writer, s: [u8]) {
+    if w.muted { return }
+    let n = s.len()
+    if w.pre {
+        if n == 0 { return }
+        w.settle()
+        for c in s { if c >= ' ' || c == '\n' || c == '\t' { w.out.push_byte(c) } }
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c <= ' ' {
+            w.space = true
+            i += 1
+            continue
+        }
+        // A no-break space.
+        if c == 0xC2 && i + 1 < n && s[i + 1] == 0xA0 {
+            w.space = true
+            i += 2
+            continue
+        }
+        let start = i
+        while i < n && s[i] > ' ' && !(s[i] == 0xC2 && i + 1 < n && s[i + 1] == 0xA0) { i += 1 }
+        w.settle()
+        w.out.push_bytes(s[start..i])
+    }
+}
+
+/// Writes text of the HTML, decoding its character references.
+priv fn Writer.markup(mut w: Writer, s: [u8]) {
+    if w.muted || s.len() == 0 { return }
+    if std.bytes.find_byte(s, 0, s.len(), '&') == s.len() {
+        w.words(s)
+        return
+    }
+    let plain = std.bytes.Bytes.with_capacity(s.len())
+    html.decode_entities_into(s, .Data, mut plain)
+    w.words(plain.view_of())
+}
+
+/// A link or button that is being written.
+priv struct Open {
+    is_link: bool,
+    /// The text's length and the white space that was due before it, to take it back.
+    mark: u64,
+    breaks: u64,
+    space: bool,
+    gap: bool,
+    prefix: str,
+    /// Where its words begin.
+    words: u64,
+    /// What to say when it holds no words.
+    label: str,
+}
+
+priv struct Reader {
+    page: Page,
+    w: Writer,
+    open: Option<Open> = .None,
+    form: Option<u64> = .None,
+    /// Fields that name their form, which may come later in the page.
+    owners: Vec<(u64, str)> = [],
+    lost_ends: u64 = 0,
+    /// The page comes from the window, where scripts run and every marked element does something.
+    live: bool = false,
+    /// The mark of the tag that is being read.
+    mark: u64 = NO_MARK,
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == ':'
+}
+
+/// Text of the page's bytes, which are valid UTF-8 up to where a tag cuts them.
+priv fn text_of(s: [u8]) -> str { std.text.from_utf8_lossy(s) }
+
+/// The name of the tag at `at`, in lower case. Long names are cut; no name that matters is long.
+priv fn tag_name(h: [u8], at: u64) -> str {
+    let name = ""
+    let i = at
+    while i < h.len() && is_name_byte(h[i]) && i - at < 20 {
+        name.push_byte(std.text.ascii_lower(h[i]))
+        i += 1
+    }
+    name
+}
+
+/// Where the `>` of the tag at `at` is, past any quoted value, or the end of the page.
+priv fn tag_end(h: [u8], at: u64) -> u64 {
+    let n = h.len()
+    let i = at
+    // Quotes only count as such after an equals sign.
+    let after_equals = false
+    while i < n {
+        let c = h[i]
+        if c == '>' { return i }
+        if after_equals && (c == '"' || c == '\'') {
+            i = std.bytes.find_byte(h, i + 1, n, c)
+            if i == n { return n }
+            after_equals = false
+        } else if c == '=' {
+            after_equals = true
+        } else if c > ' ' {
+            after_equals = false
+        }
+        i += 1
+    }
+    n
+}
+
+/// The value of the attribute `want` in the tag's bytes, decoded. An attribute without one is "".
+priv fn attr(tag: [u8], want: str) -> Option<str> {
+    let n = tag.len()
+    let name: [u8] = want
+    let i: u64 = 0
+    while i < n && is_name_byte(tag[i]) { i += 1 }
+    while i < n {
+        while i < n && (tag[i] <= ' ' || tag[i] == '/') { i += 1 }
+        let start = i
+        while i < n && tag[i] > ' ' && (tag[i] != '=' || i == start) && tag[i] != '/' { i += 1 }
+        let end = i
+        while i < n && tag[i] <= ' ' { i += 1 }
+        let from = i
+        let to = i
+        if i < n && tag[i] == '=' {
+            i += 1
+            while i < n && tag[i] <= ' ' { i += 1 }
+            if i < n && (tag[i] == '"' || tag[i] == '\'') {
+                from = i + 1
+                to = std.bytes.find_byte(tag, from, n, tag[i])
+                i = std.num.min(to + 1, n)
+            } else {
+                from = i
+                while i < n && tag[i] > ' ' { i += 1 }
+                to = i
+            }
+        }
+        if end - start == name.len() {
+            let same = true
+            for k in 0..name.len() { if std.text.ascii_lower(tag[start + k]) != name[k] { same = false; break } }
+            if same { return .Some(html.decode_entities_in(text_of(tag[from..to]), .Attribute)) }
+        }
+    }
+    .None
+}
+
+priv fn attr_or(tag: [u8], want: str, fallback: str) -> str { attr(tag, want) ?? fallback.clone() }
+
+/// Where the end tag `</name` begins at or after `at`, or the end of the page.
+priv fn find_end(h: [u8], at: u64, name: str) -> u64 {
+    let n = h.len()
+    let i = at
+    while i < n {
+        i = std.bytes.find_byte(h, i, n, '<')
+        if i + 1 < n && h[i + 1] == '/' && tag_name(h, i + 2) == name { return i }
+        if i < n { i += 1 }
+    }
+    n
+}
+
+/// Where the element that was opened just before `at` ends, counting elements of the same name
+/// inside it.
+priv fn find_matching_end(h: [u8], at: u64, name: str) -> Option<u64> {
+    let n = h.len()
+    let depth: u64 = 1
+    let i = at
+    while true {
+        i = std.bytes.find_byte(h, i, n, '<')
+        if i + 1 >= n { return .None }
+        if h[i + 1] == '/' {
+            if tag_name(h, i + 2) == name {
+                depth -= 1
+                if depth == 0 { return .Some(i) }
+            }
+        } else if tag_name(h, i + 1) == name {
+            depth += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_void(name: str) -> bool {
+    match name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Whether nobody would see the element. What a page hides may be meant to mislead an agent.
+priv fn is_unseen(tag: [u8], name: str) -> bool {
+    if name == "template" || name == "svg" || name == "object" || name == "canvas" { return true }
+    if attr(tag, "hidden") is .Some(v) { if v != "until-found" { return true } }
+    if attr(tag, "style") is .Some(style) {
+        let plain = style.replace(" ", "").ascii_lower_str()
+        return plain.contains("display:none") || plain.contains("visibility:hidden")
+    }
+    false
+}
+
+/// Shrinks white space and brackets out of `s`, for a label.
+priv fn tidy(s: str) -> str {
+    let w = Writer { out: std.bytes.Bytes.new() }
+    w.words(s)
+    w.out.into_str_lossy()
+}
+
+/// Opens the bracket of number `refs.len()`, which must have been added just now.
+priv fn Reader.bracket(mut r: Reader, kind: str) {
+    r.w.settle()
+    r.w.out.push_byte('[')
+    r.w.out.push_u64(r.page.refs.len())
+    if !kind.is_empty() {
+        r.w.out.push_byte(' ')
+        r.w.out.push_str(kind)
+    }
+}
+
+priv fn Reader.open_ref(mut r: Reader, is_link: bool, move target: Ref, move label: str) {
+    r.close_ref()
+    if r.w.muted { return }
+    r.page.refs.push(move target)
+    r.page.marks.push(r.mark)
+    let mark = r.w.out.len()
+    let (breaks, space, gap, prefix) = (r.w.breaks, r.w.space, r.w.gap, r.w.prefix.clone())
+    r.bracket(if is_link { "" } else { "button" })
+    r.w.out.push_byte(' ')
+    r.w.tight = true
+    r.w.inside = true
+    r.open = .Some(Open { is_link, mark, breaks, space, gap, prefix, words: r.w.out.len(), label: move label })
+}
+
+/// Whether nothing stands in front of the next words that a space should part them from.
+priv fn mark_is_open(done: [u8]) -> bool { done.len() == 0 || done[done.len() - 1] == '\n' }
+
+priv fn Reader.close_ref(mut r: Reader) {
+    let .Some(o) = std.mem.replace(mut r.open, .None) else { return }
+    if r.w.out.len() == o.words {
+        let label = tidy(o.label)
+        if label.is_empty() && o.is_link {
+            // Nobody could tell what it is, so it gets no number.
+            r.w.out.truncate(o.mark)
+            let _ = r.page.refs.pop() catch { NotFound { .. } => Ref.Control { field: 0 } }
+            let _ = r.page.marks.pop() ?? 0
+            r.w.inside = false
+            r.w.tight = mark_is_open(r.w.out.view_of())
+            r.w.breaks = o.breaks
+            r.w.space = o.space
+            r.w.gap = o.gap
+            r.w.prefix = o.prefix.clone()
+            return
+        } else {
+            r.w.out.push_str(label)
+            r.w.out.push_byte(']')
+        }
+    } else {
+        r.w.out.push_byte(']')
+    }
+    r.w.inside = false
+    r.w.tight = false
+}
+
+/// Adds a control. It belongs to the open form unless its tag names another.
+priv fn Reader.add_field(mut r: Reader, tag: [u8], move f: Field) -> u64 {
+    f.form = r.form
+    let at = r.page.fields.len()
+    if attr(tag, "form") is .Some(id) { r.owners.push((at, id.clone())) }
+    r.page.fields.push(move f)
+    at
+}
+
+/// Shows a control as `[3 text q (Search the site) = cats]`.
+priv fn Reader.show_field(mut r: Reader, tag: [u8], at: u64, kind: str) {
+    if r.w.muted { return }
+    r.close_ref()
+    r.page.refs.push(Ref.Control { field: at })
+    r.page.marks.push(r.mark)
+    r.bracket(kind)
+    let f = r.page.fields[at]
+    let hint = tidy(attr(tag, "aria-label") ?? attr(tag, "placeholder") ?? attr(tag, "title") ?? "")
+    if !f.name.is_empty() { r.w.out.push_str(" ${f.name}") }
+    if !hint.is_empty() { r.w.out.push_str(" ($hint)") }
+    match f.kind {
+        .Check | .Radio => r.w.out.push_str(" ${f.value}${if f.on { " (on)" } else { " (off)" }}"),
+        .Select => {
+            r.w.out.push_str(" = ${f.value} of ")
+            for i in 0..std.num.min(f.options.len(), SHOWN_OPTIONS) {
+                if i > 0 { r.w.out.push_str(", ") }
+                r.w.out.push_str(f.options[i].1)
+            }
+            if f.options.len() > SHOWN_OPTIONS { r.w.out.push_str(", and ${f.options.len() - SHOWN_OPTIONS} more") }
+        },
+        .Password => {},
+        _ => if !f.value.is_empty() { r.w.out.push_str(" = ${tidy(f.value)}") },
+    }
+    r.w.out.push_byte(']')
+    r.w.space = true
+}
+
+priv fn Reader.read_input(mut r: Reader, tag: [u8]) {
+    let name = attr_or(tag, "name", "")
+    let value = attr_or(tag, "value", "")
+    let kind = attr_or(tag, "type", "text").ascii_lower_str()
+    match kind {
+        "hidden" => { let _ = r.add_field(tag, Field { kind: .Hidden, name, value }) },
+        "submit" | "image" => {
+            let label = if !value.is_empty() { value.clone() } else { attr_or(tag, "alt", "Submit") }
+            let at = r.add_field(tag, Field { kind: .Submit, name, value })
+            r.open_ref(false, Ref.Control { field: at }, label)
+            r.close_ref()
+            r.w.space = true
+        },
+        // These do nothing without scripts.
+        "button" | "reset" => if r.mark != NO_MARK {
+            let at = r.add_field(tag, Field { kind: .Submit, name, value: value.clone() })
+            r.open_ref(false, Ref.Control { field: at }, value)
+            r.close_ref()
+            r.w.space = true
+        },
+        "checkbox" | "radio" => {
+            let on = attr(tag, "checked") is .Some(_)
+            let sent = attr_or(tag, "value", "on")
+            let which = if kind == "radio" { FieldKind.Radio } else { FieldKind.Check }
+            let at = r.add_field(tag, Field { kind: which, name, value: sent, on })
+            r.show_field(tag, at, kind)
+        },
+        "file" => {
+            let at = r.add_field(tag, Field { kind: .Unsupported, name, value: "" })
+            r.show_field(tag, at, "file (not supported)")
+        },
+        _ => {
+            let which = if kind == "password" { FieldKind.Password } else { FieldKind.Text }
+            let at = r.add_field(tag, Field { kind: which, name, value })
+            r.show_field(tag, at, kind)
+        },
+    }
+}
+
+/// Reads the options between `from` and `to`.
+priv fn Reader.read_select(mut r: Reader, tag: [u8], h: [u8], from: u64, to: u64) {
+    let options: Vec<(str, str)> = []
+    let chosen: Option<u64> = .None
+    let i = from
+    while i < to {
+        i = std.bytes.find_byte(h, i, to, '<')
+        if i >= to { break }
+        if tag_name(h, i + 1) != "option" { i += 1; continue }
+        let end = std.num.min(tag_end(h, i + 1), to)
+        let next = if end < to { std.bytes.find_byte(h, end + 1, to, '<') } else { to }
+        let words = if end < to { tidy(html.decode_entities(text_of(h[end + 1..next]))) } else { "" }
+        let option = h[i + 1..end]
+        if attr(option, "selected") is .Some(_) { chosen = .Some(options.len()) }
+        let value = attr_or(option, "value", words)
+        options.push((move value, move words))
+        i = next
+    }
+    let value = if options.is_empty() { "" } else { options[chosen ?? 0].0.clone() }
+    let at = r.add_field(tag, Field { kind: .Select, name: attr_or(tag, "name", ""), value, options: move options })
+    r.show_field(tag, at, "select")
+}
+
+/// The address in a refresh such as `5; url=/next`.
+priv fn refresh_address(content: str) -> Option<str> {
+    let at = content.ascii_lower_str().find("url=") catch { NotFound { .. } => return .None }
+    let c = content[at + 4..content.len()].trim()
+    .Some(c.trim_bytes({ b => b == '"' || b == '\'' }))
+}
+
+/// Whether a click on a link to `href` could lead anywhere.
+priv fn leads_somewhere(href: str) -> bool {
+    let h = href.trim().ascii_lower_str()
+    if h.is_empty() || h.starts_with("#") { return false }
+    for scheme in ["javascript:", "mailto:", "tel:", "data:", "blob:", "about:"] {
+        if h.starts_with(scheme) { return false }
+    }
+    true
+}
+
+/// Reads a start tag. Returns where to go on, which for some elements is past what they hold.
+priv fn Reader.start(mut r: Reader, h: [u8], name: str, tag: [u8], after: u64) -> u64 {
+    match name {
+        "script" | "style" => {
+            if name == "script" { r.page.has_scripts = true }
+            return find_end(h, after, name)
+        },
+        "title" => {
+            let end = find_end(h, after, name)
+            if r.page.title.is_empty() && !r.w.muted { r.page.title = tidy(html.decode_entities(text_of(h[after..end]))) }
+            return end
+        },
+        "textarea" => {
+            let end = find_end(h, after, name)
+            let at = r.add_field(tag, Field { kind: .Text, name: attr_or(tag, "name", ""), value: html.decode_entities(text_of(h[after..end])) })
+            r.show_field(tag, at, "textarea")
+            return end
+        },
+        "select" => {
+            let end = find_end(h, after, name)
+            r.read_select(tag, h, after, end)
+            return end
+        },
+        "iframe" => {
+            let src = attr_or(tag, "src", "")
+            if leads_somewhere(src) && !r.w.muted {
+                let label = "frame ${attr_or(tag, "title", "")}"
+                r.open_ref(true, Ref.Link { href: src }, label)
+                r.close_ref()
+            }
+            return find_end(h, after, name)
+        },
+        "base" => if r.page.base.is_empty() { r.page.base = attr_or(tag, "href", "") },
+        "meta" => if attr_or(tag, "http-equiv", "").eq_ignore_ascii_case("refresh") {
+            if refresh_address(attr_or(tag, "content", "")) is .Some(to) {
+                r.open_ref(true, Ref.Link { href: to.clone() }, "this page sends you on to here")
+                r.close_ref()
+                r.w.break_line(1)
+            }
+        },
+        "a" => {
+            let href = attr_or(tag, "href", "")
+            if (leads_somewhere(href) && !r.live) || r.mark != NO_MARK {
+                r.open_ref(true, Ref.Link { href }, attr(tag, "aria-label") ?? attr(tag, "title") ?? "")
+            } else {
+                r.close_ref()
+            }
+        },
+        "button" => {
+            let kind = attr_or(tag, "type", "submit").ascii_lower_str()
+            if r.mark != NO_MARK || (kind == "submit" && (r.form is .Some(_) || attr(tag, "form") is .Some(_))) {
+                let at = r.add_field(tag, Field { kind: .Submit, name: attr_or(tag, "name", ""), value: attr_or(tag, "value", "") })
+                r.open_ref(false, Ref.Control { field: at }, attr(tag, "aria-label") ?? attr(tag, "title") ?? "")
+            }
+        },
+        "input" => r.read_input(tag),
+        "form" => {
+            r.w.break_line(1)
+            let post = attr_or(tag, "method", "").eq_ignore_ascii_case("post")
+            r.form = .Some(r.page.forms.len())
+            r.page.forms.push(Form { action: attr_or(tag, "action", ""), post, id: attr_or(tag, "id", "") })
+        },
+        "img" => {
+            let alt = tidy(attr_or(tag, "alt", ""))
+            if !alt.is_empty() { if r.w.inside { r.w.words(alt) } else { r.w.words("(image: $alt)") } }
+        },
+        "br" => if r.w.pre { r.w.words("\n") } else { r.w.break_line(1) },
+        "hr" => r.w.break_line(2),
+        "li" => {
+            r.w.prefix = ""
+            r.w.break_line(1)
+            if !r.w.muted && !r.w.inside { r.w.prefix = "- " }
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            r.w.break_line(2)
+            if !r.w.muted && !r.w.inside { for _ in 0..(name.byte(1) - '0') { r.w.prefix.push("#") }; r.w.prefix.push(" ") }
+        },
+        "tr" => r.w.break_line(1),
+        "td" | "th" => if !r.w.muted && !r.w.inside && r.w.breaks == 0 && r.w.out.len() > 0 { r.w.gap = true },
+        "pre" => if !r.w.muted && !r.w.inside && !r.w.pre {
+            r.w.break_line(2)
+            r.w.prefix.push("```\n")
+            r.w.pre = true
+        },
+        _ => r.w.break_line(breaks_around(name)),
+    }
+    after
+}
+
+priv fn breaks_around(name: str) -> u64 {
+    match name {
+        "p" | "table" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "dl" => 2,
+        "div" | "section" | "article" | "header" | "footer" | "main" | "nav" | "aside" | "form" | "fieldset" | "figure"
+            | "figcaption" | "address" | "dt" | "dd" | "details" | "summary" | "legend" | "tr" | "li" | "caption" | "body" | "noscript" => 1,
+        _ => 0,
+    }
+}
+
+priv fn Reader.end(mut r: Reader, name: str) {
+    match name {
+        "a" => if r.open is .Some(o) { if o.is_link { r.close_ref() } },
+        "button" => if r.open is .Some(o) { if !o.is_link { r.close_ref(); r.w.space = true } },
+        "form" => {
+            r.close_ref()
+            r.form = .None
+            r.w.break_line(1)
+        },
+        "pre" => if r.w.pre && !r.w.muted {
+            r.w.pre = false
+            if r.w.prefix.is_empty() {
+                let done = r.w.out.view_of()
+                if done.len() > 0 && done[done.len() - 1] != '\n' { r.w.out.push_byte('\n') }
+                r.w.out.push_str("```")
+            }
+            r.w.prefix = ""
+            r.w.break_line(2)
+        },
+        "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            // An empty one leaves nothing behind.
+            if !r.w.muted { r.w.prefix = "" }
+            r.w.break_line(breaks_around(name))
+        },
+        _ => r.w.break_line(breaks_around(name)),
+    }
+}
+
+/// Reads a whole page.
+pub fn read_page(source: str, live: bool = false) -> Page {
+    let h: [u8] = source
+    let n = h.len()
+    let r = Reader { page: Page {}, w: Writer { out: std.bytes.Bytes.with_capacity(n / 8) }, live }
+    let i: u64 = 0
+    // Where the hidden element ends that the reader is in.
+    let unseen_to: u64 = 0
+    while i < n {
+        if r.w.muted && i >= unseen_to { r.w.muted = false }
+        let lt = std.bytes.find_byte(h, i, n, '<')
+        r.w.markup(h[i..lt])
+        if lt + 1 >= n { break }
+        let c = h[lt + 1]
+        if c == '!' {
+            if std.bytes.starts_with(h[lt..n], "<!--") {
+                let end = std.bytes.find(h, lt + 4, n, "-->")
+                i = std.num.min(end + 3, n)
+            } else {
+                i = std.num.min(std.bytes.find_byte(h, lt, n, '>') + 1, n)
+            }
+            continue
+        }
+        if c == '/' {
+            r.end(tag_name(h, lt + 2))
+            i = std.num.min(std.bytes.find_byte(h, lt, n, '>') + 1, n)
+            continue
+        }
+        if !is_name_byte(c) {
+            // A lone `<`, or a processing instruction.
+            if c == '?' { i = std.num.min(std.bytes.find_byte(h, lt, n, '>') + 1, n) } else { r.w.words("<"); i = lt + 1 }
+            continue
+        }
+        let name = tag_name(h, lt + 1)
+        let end = tag_end(h, lt + 1)
+        let tag = h[lt + 1..end]
+        let after = std.num.min(end + 1, n)
+        if !r.w.muted && !is_void(name) && r.lost_ends < MAX_LOST_ENDS && is_unseen(tag, name) {
+            if find_matching_end(h, after, name) is .Some(to) {
+                r.w.muted = true
+                unseen_to = to
+            } else {
+                r.lost_ends += 1
+            }
+        }
+        r.mark = if r.live { std.num.parse_u64(attr_or(tag, "data-cap", "")) catch { _ => NO_MARK } } else { NO_MARK }
+        // An element that holds nothing is only skipped itself.
+        let lone = !r.w.muted && is_void(name) && is_unseen(tag, name)
+        if lone { r.w.muted = true }
+        i = r.start(h, name, tag, after)
+        if lone { r.w.muted = false }
+    }
+    r.w.muted = false
+    r.close_ref()
+    if r.w.pre && r.w.prefix.is_empty() { r.w.out.push_str("\n```") }
+    for (field, id) in r.owners {
+        for k in 0..r.page.forms.len() { if r.page.forms[k].id == id { r.page.fields[field].form = .Some(k) } }
+    }
+    let Reader { page, w, .. } = move r
+    let Writer { out, .. } = move w
+    page.text = out.into_str_lossy()
+    page
+}

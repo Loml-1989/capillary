@@ -1,0 +1,627 @@
+/// What people do on a page: click, type, scroll and send forms.
+namespace capillary
+
+// ---- scrolling ----
+
+pub fn Tab.scroll_to(mut t: Tab, y: f32) {
+    let most = std.num.max(t.site.long - t.site.height, 0.0)
+    // To a whole pixel of the screen, or everything would shiver.
+    let to = std.num.clamp(std.f32.round(y * t.site.scale) / t.site.scale, 0.0, most)
+    if to == t.site.scroll || to != to { return }
+    t.site.scroll = to
+    if t.site.boxes.len() > 1 { t.site.place() }
+    if t.js { t.push_once(Step.Call { what: 4, a: ROOT.to_i64(), b: 1, s: "scroll", then: .Nothing }) }
+}
+
+/// Queues an event unless the same one waits already.
+pub fn Tab.push_once(mut t: Tab, move s: Step) {
+    if t.todo.len() > 0 { if t.todo[t.todo.len() - 1] is .Call { what: 4, a, .. } { if s is .Call { what: 4, a: b, s: name, .. } { if a == b && name == "scroll" { return } } } }
+    t.todo.push(move s)
+}
+
+pub fn Tab.scroll_by(mut t: Tab, by: f32, x: f32, y: f32) {
+    // The innermost part that scrolls by itself and can go further that way.
+    let n = t.site.hit(x, y + t.site.scroll)
+    while n != 0 {
+        if n.to_u64() < t.site.box_of.len() {
+            let b = t.site.box_of[n.to_u64()]
+            if t.site.scroll_heights.lookup(b) is .Some(long) {
+                let k = t.site.boxes[b.to_u64()]
+                let now = t.site.dom.scrolls.lookup(n) ?? 0.0
+                let to = std.num.clamp(now + by, 0.0, std.num.max(long - k.h, 0.0))
+                if to != now && t.site.style_of(b).flow_y == .Scroll { t.scroll_node(n, to); return }
+            }
+        }
+        n = t.site.dom.up(n)
+    }
+    t.scroll_to(t.site.scroll + by)
+}
+
+pub fn Tab.scroll_node(mut t: Tab, n: u32, to: f32) {
+    t.site.dom.scrolls.insert(n, std.num.max(to, 0.0))
+    if t.site.boxes.len() > 1 { t.site.place() }
+    if t.js { t.push_once(Step.Call { what: 4, a: n.to_i64(), b: 0, s: "scroll", then: .Nothing }) }
+}
+
+/// Brings an element into view, if it isn't.
+pub fn Tab.show_node(mut t: Tab, n: u32, top: bool) {
+    let up = t.site.dom.up(n)
+    while up != 0 {
+        if up.to_u64() < t.site.box_of.len() {
+            let b = t.site.box_of[up.to_u64()]
+            if t.site.scroll_heights.contains(b) {
+                if t.site.rect_of(n) is .Some((_, y, _, h)) {
+                    let k = t.site.boxes[b.to_u64()]
+                    if y < k.ay || y + h > k.ay + k.h { let now = t.site.dom.scrolls.lookup(up) ?? 0.0; t.scroll_node(up, now + y - k.ay - (if top { 0.0 } else { (k.h - h) / 2.0 })) }
+                }
+            }
+        }
+        up = t.site.dom.up(up)
+    }
+    let .Some((_, y, _, h)) = t.site.rect_of(n) else { return }
+    if top { t.scroll_to(y) } else if y < t.site.scroll + 60.0 || y + h > t.site.scroll + t.site.height - 20.0 { t.scroll_to(y - std.num.max((t.site.height - h) / 2.0, 60.0)) }
+}
+
+/// Scrolls to the element that the end of an address names, once the page is laid out.
+pub fn Tab.show_id(mut t: Tab, id: str) {
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, id)
+    let n = t.site.dom.by_id(ROOT, plain)
+    if n != 0 && t.site.boxes.len() > 1 { t.show_node(n, true) } else if id == "top" || id.is_empty() { t.scroll_to(0.0) } else { t.wish = plain }
+}
+
+pub fn Dom.by_id(d: Dom, top: u32, id: str) -> u32 {
+    let n = d.after(top, top)
+    while n != 0 {
+        if d.nodes[n.to_u64()].kind == ELEMENT { if d.attr(n, "id") is .Some(v) { if v == id { return n } } }
+        n = d.after(n, top)
+    }
+    0
+}
+
+// ---- pointing ----
+
+pub fn Tab.mouse(mut t: Tab, n: u32, kind: str, buttons: i64, move then: Then) {
+    t.todo.push(Step.Call { what: 2, a: n.to_i64(), b: 0, s: "$kind,${t.x.to_i32()},${t.y.to_i32()},0,$buttons,${if kind == "click" { 1u64 } else { 0 }}", then: move then })
+}
+
+/// Clicks for the agent. While somebody watches, the drop goes there first.
+pub fn Tab.tap_seen(mut t: Tab, x: f32, y: f32) {
+    if !t.shown { t.tap(x, y); return }
+    t.glide(x, y)
+    t.later = [(x, y)]
+}
+
+pub fn Tab.glide(mut t: Tab, x: f32, y: f32) { t.from_x = t.x; t.from_y = t.y; t.x = x; t.y = y; t.moved = std.num.max(t.now, 1) }
+
+/// Clicks at a place in the window.
+pub fn Tab.tap(mut t: Tab, x: f32, y: f32) {
+    t.point_at(x, y)
+    let n = t.site.hit(x, y + t.site.scroll)
+    if n == 0 { return }
+    t.click_node(n)
+}
+
+/// The pointer goes somewhere.
+pub fn Tab.point_at(mut t: Tab, x: f32, y: f32) {
+    t.x = x
+    t.y = y
+    let n = t.site.hit(x, y + t.site.scroll)
+    let was = t.site.dom.hover
+    if n == was { return }
+    t.site.dom.hover = n
+    if t.site.sheet.hover_rules { t.site.dom.version += 1 }
+    if t.js {
+        if was != 0 { t.mouse(was, "mouseout", 0, .Nothing) }
+        if n != 0 { for k in ["pointerover", "mouseover", "pointermove", "mousemove"] { t.mouse(n, k, 0, .Nothing) } }
+        // These two go to each element that the pointer came into, and don't travel up.
+        let up = n
+        let depth: u64 = 0
+        while up > ROOT && depth < 40 { if !t.site.dom.is_under(was, up) || was == 0 { t.mouse(up, "mouseenter", 0, .Nothing) }; up = t.site.dom.up(up); depth += 1 }
+        up = was
+        while up > ROOT && depth < 80 { if !t.site.dom.is_under(n, up) || n == 0 { t.mouse(up, "mouseleave", 0, .Nothing) }; up = t.site.dom.up(up); depth += 1 }
+    }
+}
+
+pub fn Tab.click_node(mut t: Tab, n: u32) {
+    t.mouse(n, "pointerdown", 1, .Nothing)
+    t.mouse(n, "mousedown", 1, .Focus { node: n })
+    t.mouse(n, "pointerup", 0, .Nothing)
+    t.mouse(n, "mouseup", 0, .Nothing)
+    t.click_only(n)
+}
+
+/// The click itself, without the presses before it.
+pub fn Tab.click_only(mut t: Tab, n: u32) { t.todo.push(Step.Call { what: 0, a: n.to_i64(), b: 0, s: "", then: .Nothing }); t.mouse(n, "click", 0, .Act { node: n }) }
+
+/// The nearest element around `n` that can have the focus.
+pub fn Tab.focusable(t: Tab, n: u32) -> u32 {
+    let i = n
+    while i > ROOT {
+        if t.site.dom.nodes[i.to_u64()].kind == ELEMENT && t.site.dom.attr(i, "disabled") is .None {
+            match t.site.dom.nodes[i.to_u64()].text {
+                "input" | "textarea" | "select" | "button" | "summary" | "iframe" => return i,
+                "a" => if t.site.dom.attr(i, "href") is .Some(_) { return i },
+                _ => if t.site.dom.attr(i, "tabindex") is .Some(_) || t.is_editable(i) { return i },
+            }
+        }
+        i = t.site.dom.up(i)
+    }
+    0
+}
+
+pub fn Tab.is_editable(t: Tab, n: u32) -> bool { if t.site.dom.attr(n, "contenteditable") is .Some(v) { v != "false" } else { false } }
+
+pub fn Tab.focus_at(mut t: Tab, n: u32) {
+    let to = t.focusable(n)
+    if to == t.site.dom.focus { return }
+    // With scripts, the page says who is told, and answers with the new focus.
+    if t.js { t.todo.insert(0, Step.Call { what: 10, a: to.to_i64(), b: 0, s: "", then: .Nothing }) ?? () } else { t.site.dom.focus = to }
+    t.site.dom.version += 1
+}
+
+/// Boxes and radio buttons change before the page hears of the click.
+pub fn Tab.before_click(mut t: Tab, n: u32) {
+    t.undo = []
+    let i = t.box_around(n)
+    if i == 0 { return }
+    let was = t.site.dom.is_ticked(i)
+    if t.site.dom.attr_text(i, "type").eq_ignore_ascii_case("radio") {
+        t.undo.push((i, was, t.site.dom.ticked_radio(i)))
+        t.site.dom.tick(i, true)
+    } else {
+        t.undo.push((i, was, 0u32))
+        t.site.dom.tick(i, !was)
+    }
+}
+
+/// The check box or radio button that `n` is, if it can be switched.
+pub fn Tab.box_around(t: Tab, n: u32) -> u32 {
+    if !t.site.dom.is(n, "input") || t.site.dom.attr(n, "disabled") is .Some(_) { return 0 }
+    let kind = t.site.dom.attr_text(n, "type")
+    if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") { n } else { 0 }
+}
+
+/// Which radio button of the same group is on.
+pub fn Dom.ticked_radio(d: Dom, n: u32) -> u32 {
+    for r in d.radio_group(n) { if d.is_ticked(r) { return r } }
+    0
+}
+
+pub fn Dom.radio_group(d: Dom, n: u32) -> Vec<u32> {
+    let name = d.attr_text(n, "name")
+    let form = d.form_of(n)
+    let out: Vec<u32> = []
+    let i = d.after(ROOT, ROOT)
+    while i != 0 {
+        if d.is(i, "input") && d.attr_text(i, "type").eq_ignore_ascii_case("radio") && d.attr_text(i, "name") == name && d.form_of(i) == form { out.push(i) }
+        i = d.after(i, ROOT)
+    }
+    out
+}
+
+pub fn Dom.tick(mut d: Dom, n: u32, on: bool) {
+    if on && d.is(n, "input") && d.attr_text(n, "type").eq_ignore_ascii_case("radio") { for r in d.radio_group(n) { d.ticks.insert(r, false) } }
+    if d.is(n, "option") {
+        // Of an ordinary select, only one option is chosen.
+        let s = d.parent(n)
+        while s != 0 && !d.is(s, "select") { s = d.parent(s) }
+        if s != 0 && on { let v = d.option_value(n); d.values.insert(s, v) }
+    }
+    d.ticks.insert(n, on)
+    d.version += 1
+}
+
+pub fn Tab.undo_click(mut t: Tab) {
+    for (n, was, other) in std.mem.take(mut t.undo) {
+        t.site.dom.tick(n, was)
+        if other != 0 { t.site.dom.tick(other, true) }
+    }
+}
+
+/// The form that a field belongs to, or 0.
+pub fn Dom.form_of(d: Dom, n: u32) -> u32 {
+    if d.attr(n, "form") is .Some(id) { let f = d.by_id(ROOT, id.to_owned()); if f != 0 { return f } }
+    let i = d.parent(n)
+    while i != 0 { if d.is(i, "form") { return i }; i = d.parent(i) }
+    0
+}
+
+pub fn Tab.tell(mut t: Tab, n: u32, what: str) { if t.js { t.todo.push(Step.Call { what: 4, a: n.to_i64(), b: 1, s: what.clone(), then: .Nothing }) } }
+
+/// Does what a click on `n` does by itself.
+pub fn Tab.act(mut t: Tab, n: u32) needs { std.sys.Clock } {
+    if t.undo.len() > 0 { let (i, _, _) = t.undo[0]; t.undo = []; t.tell(i, "input"); t.tell(i, "change"); return }
+    let i = n
+    while i > ROOT {
+        if t.site.dom.nodes[i.to_u64()].kind == ELEMENT {
+            let name = t.site.dom.nodes[i.to_u64()].text.clone()
+            match name {
+                "a" | "area" => {
+                    let href = if t.site.dom.attr(i, "href") is .Some(h) { h.to_owned() } else if t.site.dom.attr(i, "xlink:href") is .Some(h) { h.to_owned() } else { i = t.site.dom.up(i); continue }
+                    if href.trim().ascii_lower_str().starts_with("javascript:") { if t.js { let s = ""; std.enc.push_percent_decode_lossy(mut s, href.trim()); t.todo.push(call(13, 0, "${s[11..s.len()]};0")) }; return }
+                    // Many of these are buttons by a script; to the page they mean its top.
+                    if href.trim() == "#" { if t.base == t.url || without_hash(t.base) == without_hash(t.url) { t.scroll_to(0.0); return } }
+                    if join_url(t.base, href) is .Some(u) { if is_web(u) { t.apart_next = t.site.dom.attr_text(i, "target") == "_blank"; t.go(u, "GET", "", PUSH) } else { t.failed = "this link is not for a browser: $u" } }
+                    return
+                },
+                "button" | "input" => {
+                    if t.site.dom.attr(i, "disabled") is .Some(_) { return }
+                    let kind = t.site.dom.attr_text(i, "type").ascii_lower_str()
+                    if kind == "submit" || kind == "image" || (name == "button" && kind != "button" && kind != "reset") {
+                        let f = t.site.dom.form_of(i)
+                        if f != 0 { t.ask_form(f, i) }
+                    } else if kind == "reset" { let f = t.site.dom.form_of(i); if f != 0 { t.reset_form(f) } }
+                    return
+                },
+                "label" => {
+                    let of = t.site.dom.attr_text(i, "for")
+                    let to = if of.is_empty() { 0u32 } else { t.site.dom.by_id(ROOT, of) }
+                    if of.is_empty() { let k = t.site.dom.after(i, i); while k != 0 { if to == 0 && t.site.dom.nodes[k.to_u64()].kind == ELEMENT { match t.site.dom.nodes[k.to_u64()].text { "input" | "textarea" | "select" | "button" => to = k, _ => {} } }; k = t.site.dom.after(k, i) } }
+                    if to != 0 { t.focus_at(to); t.click_only(to) }
+                    return
+                },
+                "summary" => {
+                    let d = t.site.dom.up(i)
+                    if t.site.dom.is(d, "details") { if t.site.dom.attr(d, "open") is .Some(_) { t.site.dom.remove_attr(d, "open") } else { t.site.dom.set_attr(d, "open", "") }; if t.js { t.todo.push(call(4, d.to_i64(), "toggle")) } }
+                    return
+                },
+                "select" | "textarea" => return,
+                _ => {},
+            }
+        }
+        i = t.site.dom.up(i)
+    }
+}
+
+/// Goes to the next choice of a select, for people who click on it.
+pub fn Tab.next_option(mut t: Tab, n: u32, by: i64) {
+    let all: Vec<u32> = []
+    let i = t.site.dom.after(n, n)
+    while i != 0 { if t.site.dom.is(i, "option") && t.site.dom.attr(i, "disabled") is .None { all.push(i) }; i = t.site.dom.after(i, n) }
+    if all.is_empty() { return }
+    let now = t.site.dom.chosen_option(n)
+    let at: u64 = 0
+    for k in 0..all.len() { if all[k] == now { at = k } }
+    let to = std.num.clamp(at.to_i64() + by, 0, all.len().to_i64() - 1).to_u64()
+    let v = t.site.dom.option_value(all[to])
+    t.set_value(n, v)
+}
+
+// ---- forms ----
+
+/// Asks the page before it sends a form.
+pub fn Tab.ask_form(mut t: Tab, form: u32, button: u32) needs { std.sys.Clock } {
+    if t.js { t.todo.push(Step.Call { what: 4, a: form.to_i64(), b: 3 | button.to_i64() << 8, s: "submit", then: .Submit { form, button } }) } else { t.send_form(form, button) }
+}
+
+pub fn Tab.send_form(mut t: Tab, form: u32, button: u32) needs { std.sys.Clock } {
+    let d = t.site.dom.form_data(form, button)
+    let action = if button != 0 && t.site.dom.attr(button, "formaction") is .Some(a) { a.to_owned() } else { t.site.dom.attr_text(form, "action") }
+    let method = if button != 0 && t.site.dom.attr(button, "formmethod") is .Some(a) { a.to_owned() } else { t.site.dom.attr_text(form, "method") }
+    if method.eq_ignore_ascii_case("dialog") { return }
+    let .Some(to) = join_url(t.base, if action.trim().is_empty() { without_hash(t.url) } else { action }) else { t.failed = "the form leads nowhere"; return }
+    if !is_web(to) { t.failed = "the form leads to no web address"; return }
+    if method.eq_ignore_ascii_case("post") { t.go(to, "POST", d, PUSH); return }
+    let clean = without_hash(to)
+    t.go("${clean[0..clean.find("?") ?? clean.len()]}?$d", "GET", "", PUSH)
+}
+
+pub fn Dom.form_data(d: Dom, form: u32, button: u32) -> str {
+    let out = ""
+    let n = d.after(ROOT, ROOT)
+    while n != 0 {
+        if d.nodes[n.to_u64()].kind == ELEMENT {
+            let tag = d.nodes[n.to_u64()].text
+            if (tag == "input" || tag == "select" || tag == "textarea" || tag == "button") && d.attr(n, "disabled") is .None && d.form_of(n) == form {
+                let name = d.attr_text(n, "name")
+                let kind = if tag == "input" { d.attr_text(n, "type").ascii_lower_str() } else if tag == "button" { "button" } else { "" }
+                let sent = match kind {
+                    "checkbox" | "radio" => d.is_ticked(n),
+                    "submit" | "button" | "image" | "reset" => n == button,
+                    "file" => false,
+                    _ => true,
+                }
+                if sent && !name.is_empty() {
+                    if !out.is_empty() { out.push("&") }
+                    std.enc.push_percent(mut out, name, .Component)
+                    out.push("=")
+                    let v = if (kind == "checkbox" || kind == "radio") && d.attr(n, "value") is .None { "on" } else { d.value_of(n) }
+                    std.enc.push_percent(mut out, v, .Component)
+                }
+            }
+        }
+        n = d.after(n, ROOT)
+    }
+    out.replace("%20", "+")
+}
+
+pub fn Tab.reset_form(mut t: Tab, form: u32) {
+    let n = t.site.dom.after_deep(ROOT)
+    while n != 0 {
+        if t.site.dom.nodes[n.to_u64()].kind == ELEMENT && (t.site.dom.values.contains(n) || t.site.dom.ticks.contains(n)) && t.site.dom.form_of(n) == form { t.site.dom.values.remove(n); t.site.dom.ticks.remove(n) }
+        n = t.site.dom.after(n, ROOT)
+    }
+    t.site.dom.version += 1
+}
+
+// ---- typing ----
+
+/// Sets a field, and lets the page know as if somebody had typed it.
+pub fn Tab.set_value(mut t: Tab, n: u32, v: str) {
+    t.site.dom.values.insert(n, v.clone())
+    t.site.dom.version += 1
+    if t.js { t.todo.push(Step.Call { what: 4, a: n.to_i64(), b: 1, s: "input\0$v", then: .Nothing }); t.tell(n, "change") }
+}
+
+pub fn Tab.is_text_field(t: Tab, n: u32) -> bool {
+    if n == 0 || t.site.dom.attr(n, "disabled") is .Some(_) || t.site.dom.attr(n, "readonly") is .Some(_) { return false }
+    if t.site.dom.is(n, "textarea") { return true }
+    if !t.site.dom.is(n, "input") { return false }
+    match t.site.dom.attr_text(n, "type").ascii_lower_str() { "checkbox" | "radio" | "button" | "submit" | "reset" | "image" | "file" | "hidden" => false, _ => true }
+}
+
+/// Fills a field for the agent, or says why that can't be.
+pub fn Tab.fill(mut t: Tab, n: u32, text: str) fails { Trouble } {
+    if t.site.dom.is(n, "select") {
+        let i = t.site.dom.after(n, n)
+        let all = ""
+        while i != 0 {
+            if t.site.dom.is(i, "option") {
+                let words = t.site.dom.words(i).trim()
+                let v = t.site.dom.option_value(i)
+                if v == text || words.eq_ignore_ascii_case(text.trim()) { t.set_value(n, v); return }
+                if all.len() < 600 { if !all.is_empty() { all.push(", ") }; all.push(words) }
+            }
+            i = t.site.dom.after(i, n)
+        }
+        fail Trouble { why: "it offers only: $all" }
+    }
+    if t.is_editable(n) { t.focus_at(n); t.site.dom.set_words(n, text); t.tell(n, "input"); return }
+    if !t.is_text_field(n) { fail Trouble { why: "it can't be filled in" } }
+    // Many pages draw a field anew when it gets the focus, so its text has to come after that.
+    if t.js { t.todo.push(Step.Call { what: 10, a: t.focusable(n).to_i64(), b: 0, s: "", then: .Set { node: n, text: text.clone() } }) } else { t.focus_at(n); t.set_value(n, text) }
+}
+
+/// Types into whatever has the focus.
+pub fn Tab.insert_text(mut t: Tab, text: str) {
+    let n = t.site.dom.focus
+    if n == 0 { return }
+    if t.is_editable(n) { let old = t.site.dom.words(n); t.site.dom.set_words(n, "$old$text"); t.tell(n, "input"); return }
+    if !t.is_text_field(n) { return }
+    let v = t.site.dom.value_of(n)
+    let (anchor, caret) = t.site.dom.caret_span(n, v)
+    t.splice(n, std.num.min(anchor, caret), std.num.max(anchor, caret), text)
+}
+
+pub fn key_code(key: str) -> i64 {
+    match key {
+        "Enter" => 13, "Tab" => 9, "Escape" => 27, "Backspace" => 8, "Delete" => 46, " " | "Space" => 32, "PageUp" => 33, "PageDown" => 34, "End" => 35, "Home" => 36,
+        "ArrowLeft" => 37, "ArrowUp" => 38, "ArrowRight" => 39, "ArrowDown" => 40,
+        _ => if key.len() == 1 { let c = std.text.ascii_upper(key.byte(0)); c.to_i64() } else { 0 },
+    }
+}
+
+/// Presses and releases a key, such as `a` or `Ctrl+Shift+ArrowLeft`. Letters are typed if the page lets
+/// them through.
+pub fn Tab.key(mut t: Tab, whole: str) {
+    let (key, held) = split_key(whole)
+    let name = if key == "Space" { " " } else { key.clone() }
+    let to = if t.site.dom.focus != 0 { t.site.dom.focus } else { 0u32 }
+    let code = key_code(key)
+    let place = if name.len() == 1 && code >= 65 && code <= 90 { "Key${name.ascii_upper_str()}" } else if name.len() == 1 && code >= 48 && code <= 57 { "Digit$name" } else if name == " " { "Space" } else { name.clone() }
+    let named = name.len() > 1 && name.byte(0) < 128
+    let then: Then = if named || name == " " { .Key { key: key.clone() } } else { .Insert { text: name.clone() } }
+    if held & 5 != 0 || named { then = .Key { key: whole.clone() } }
+    t.todo.push(Step.Call { what: 3, a: to.to_i64(), b: held, s: "keydown\0$name\0$place\0$code", then })
+    t.todo.push(Step.Call { what: 3, a: to.to_i64(), b: held, s: "keyup\0$name\0$place\0$code", then: .Nothing })
+}
+
+/// What a key does if the page has no use for it.
+pub fn Tab.press(mut t: Tab, whole: str) needs { std.sys.Clock } {
+    let (key, held) = split_key(whole)
+    let n = t.site.dom.focus
+    let field = t.is_text_field(n)
+    if held & 1 != 0 && key == "v" { t.hand.wants_paste = true; return }
+    if field { if t.field_key(n, key, held) { return } }
+    if held & 1 != 0 && key == "a" {
+        // From the first text to the last.
+        let i = t.site.dom.after_deep(t.site.dom.find(ROOT, "body"))
+        t.hand.from = Spot { node: i }
+        while i != 0 { let next = t.site.dom.after_deep(i); if next == 0 { t.hand.to = Spot { node: i, at: t.site.dom.nodes[i.to_u64()].text.len().to_u32() } }; i = next }
+        t.mark()
+        return
+    }
+    if held & 1 != 0 && key == "c" { let text = t.selected_text(); if !text.is_empty() { t.hand.copy = [text] }; return }
+    if held & 5 != 0 && key != "Enter" && key != "Home" && key != "End" { return }
+    match key {
+        "Enter" => {
+            if n == 0 { return }
+            if t.site.dom.is(n, "textarea") || t.is_editable(n) { t.insert_text("\n"); return }
+            if !field && !t.site.dom.is(n, "select") { if t.box_around(n) == 0 { t.click_only(n) }; return }
+            if t.js { t.tell(n, "change") }
+            let f = t.site.dom.form_of(n)
+            if f == 0 { return }
+            // As if its first button had been pressed.
+            let i = t.site.dom.after_deep(ROOT)
+            while i != 0 {
+                if t.site.dom.nodes[i.to_u64()].kind == ELEMENT && t.site.dom.attr(i, "disabled") is .None && t.site.dom.form_of(i) == f {
+                    let kind = t.site.dom.attr_text(i, "type").ascii_lower_str()
+                    if (t.site.dom.is(i, "input") && (kind == "submit" || kind == "image")) || (t.site.dom.is(i, "button") && kind != "button" && kind != "reset") { t.click_only(i); return }
+                }
+                i = t.site.dom.after_deep(i)
+            }
+            t.ask_form(f, 0)
+        },
+        " " | "Space" => if field || t.is_editable(n) { t.insert_text(" ") } else if n != 0 && !t.site.dom.is(n, "a") { t.click_only(n) } else { t.scroll_to(t.site.scroll + t.site.height * 0.85) },
+        "Backspace" => {
+            let edit = t.is_editable(n)
+            if !field && !edit { return }
+            let v = if edit { t.site.dom.words(n) } else { t.site.dom.value_of(n) }
+            if v.is_empty() { return }
+            let cut = v[0..v.floor_char_boundary(v.len() - 1)].clone()
+            if edit { t.site.dom.set_words(n, cut) } else { t.site.dom.values.insert(n, cut); t.site.dom.version += 1 }
+            t.tell(n, "input")
+        },
+        "Escape" => { if t.hand.from.node != 0 { t.hand.from = Spot {}; t.hand.to = Spot {}; t.mark() } else if n != 0 { t.focus_at(0) } },
+        "Tab" => {
+            if held & 2 != 0 {
+                // The last one before this.
+                let (i, found) = (t.site.dom.after_deep(ROOT), 0u32)
+                while i != 0 && i != n { if t.focusable(i) == i && t.site.rect_of(i) is .Some(_) { found = i }; i = t.site.dom.after_deep(i) }
+                if found != 0 { t.focus_at(found); t.show_node(found, false) }
+                return
+            }
+            let i = if n == 0 { ROOT } else { n }
+            i = t.site.dom.after_deep(i)
+            while i != 0 { if t.focusable(i) == i && t.site.rect_of(i) is .Some(_) { t.focus_at(i); t.show_node(i, false); return }; i = t.site.dom.after_deep(i) }
+        },
+        "PageDown" => t.scroll_to(t.site.scroll + t.site.height * 0.85),
+        "PageUp" => t.scroll_to(t.site.scroll - t.site.height * 0.85),
+        "ArrowDown" | "ArrowUp" => { let by: i64 = if key == "ArrowDown" { 1 } else { -1 }; if n != 0 && t.site.dom.is(n, "select") { t.next_option(n, by) } else if !field { t.scroll_to(t.site.scroll + by.to_f32() * 60.0) } },
+        "Home" => if !field { t.scroll_to(0.0) },
+        "End" => if !field { t.scroll_to(t.site.long) },
+        _ => {},
+    }
+}
+
+// ---- for the agent ----
+
+pub fn Tab.shows(t: Tab, n: u32) -> bool {
+    if n.to_u64() >= t.site.styles.of.len() { return false }
+    let s = t.site.styles.of[n.to_u64()]
+    s != 0 && t.site.styles.list[s.to_u64()].display != .None && (t.site.styles.list[s.to_u64()].visible || t.site.styles.list[s.to_u64()].display == .Contents)
+}
+
+/// The page as HTML for the reader: only what shows, and with the number of each element that can be used.
+pub fn Tab.snapshot(t: Tab) -> str {
+    let out = std.bytes.Bytes.with_capacity(64_000)
+    out.push_str("<html><head><title>")
+    let title = t.site.dom.find(ROOT, "title")
+    if title != 0 { push_escaped(mut out, t.site.dom.words(title), false) }
+    out.push_str("</title></head>")
+    let body = t.site.dom.find(ROOT, "body")
+    if body != 0 { t.push_shown(body, mut out, 0, false) }
+    out.into_str_lossy()
+}
+
+pub fn Tab.push_shown(t: Tab, n: u32, mut out: std.bytes.Bytes, depth: u64, inside: bool) {
+    if depth > 400 || out.len() > 8_000_000 { return }
+    let node = t.site.dom.nodes[n.to_u64()]
+    if node.kind == TEXT {
+        let s = if n.to_u64() < t.site.styles.of.len() { t.site.styles.of[n.to_u64()] } else { 0u32 }
+        if s != 0 { if t.site.styles.list[s.to_u64()].visible { push_escaped(mut out, node.text, false) } } else if t.site.dom.is(t.site.dom.parent(n), "option") {
+            // Choices have no box of their own.
+            push_escaped(mut out, node.text, false)
+        }
+        return
+    }
+    if node.kind != ELEMENT { return }
+    let name = node.text.clone()
+    let shown = t.shows(n)
+    match name { "script" | "style" | "template" | "noscript" | "link" | "head" => return, _ => {} }
+    // Something in a hidden part can show again, but not if that has no box at all.
+    if !shown && name != "option" && name != "optgroup" {
+        if name == "input" && t.site.dom.attr_text(n, "type").eq_ignore_ascii_case("hidden") { return }
+        if n.to_u64() >= t.site.styles.of.len() || t.site.styles.of[n.to_u64()] == 0 || t.site.styles.list[t.site.styles.of[n.to_u64()].to_u64()].display == .None { return }
+    }
+    let mark = false
+    let tag = name.clone()
+    let edit = t.is_editable(n)
+    match name {
+        "a" | "button" | "input" | "select" | "textarea" => mark = shown,
+        "body" | "html" => {},
+        "label" => { let of = t.site.dom.attr_text(n, "for"); let to = if of.is_empty() { 0u32 } else { t.site.dom.by_id(ROOT, of) }; if of.is_empty() { let k = t.site.dom.after(n, n); while k != 0 { if t.site.dom.is(k, "input") { to = k; break }; k = t.site.dom.after(k, n) } }; if to != 0 && t.site.rect_of(to) is .None && shown && !inside { mark = true; tag = "button" } },
+        _ => {
+            let usable = name == "summary" || edit || t.site.dom.attr(n, "onclick") is .Some(_) || t.clicky.contains(n)
+            if t.site.dom.attr(n, "role") is .Some(r) { match r.to_owned() { "button" | "link" | "tab" | "menuitem" | "option" | "checkbox" | "switch" | "radio" | "combobox" | "textbox" => usable = true, _ => {} } }
+            if usable && shown && !inside && (edit || !t.holds_usable(n)) { mark = true; tag = if edit { "textarea" } else { "button" } }
+        },
+    }
+    out.push_byte('<')
+    out.push_str(tag)
+    for a in node.attrs {
+        match a.name {
+            "data-cap" | "style" | "class" | "hidden" => continue,
+            "value" | "checked" => if name != "option" && name != "button" && name != "li" { continue },
+            "selected" => continue,
+            _ => {},
+        }
+        if a.value.len() > 4000 { continue }
+        out.push_byte(' ')
+        out.push_str(a.name)
+        out.push_str("=\"")
+        push_escaped(mut out, a.value, true)
+        out.push_byte('"')
+    }
+    if mark { out.push_str(" data-cap=\"$n\"") }
+    if name == "input" {
+        let kind = t.site.dom.attr_text(n, "type").ascii_lower_str()
+        if kind == "checkbox" || kind == "radio" { if t.site.dom.is_ticked(n) { out.push_str(" checked") } }
+        if kind != "password" && kind != "file" { out.push_str(" value=\""); push_escaped(mut out, t.site.dom.value_of(n), true); out.push_byte('"') }
+    }
+    if name == "option" {
+        let s = t.site.dom.up(n)
+        while s != 0 && !t.site.dom.is(s, "select") { s = t.site.dom.up(s) }
+        if s != 0 && t.site.dom.chosen_option(s) == n { out.push_str(" selected") }
+    }
+    out.push_byte('>')
+    if is_void(name) { return }
+    if name == "textarea" || (mark && edit) { push_escaped(mut out, if edit { t.site.dom.words(n) } else { t.site.dom.value_of(n) }, false) } else if name != "svg" {
+        let c = t.site.dom.kid(n)
+        while c != 0 { t.push_shown(c, mut out, depth + 1, inside || mark); c = t.site.dom.sibling(c) }
+    } else { let title = t.site.dom.find(n, "title"); if title != 0 { push_escaped(mut out, t.site.dom.words(title), false) } }
+    out.push_str("</")
+    out.push_str(tag)
+    out.push_byte('>')
+}
+
+/// Whether something in `n` can be used by itself, or `n` is a large part of the page.
+pub fn Tab.holds_usable(t: Tab, n: u32) -> bool {
+    let i = t.site.dom.after(n, n)
+    let words: u64 = 0
+    let seen: u64 = 0
+    while i != 0 {
+        seen += 1
+        let k = t.site.dom.nodes[i.to_u64()]
+        if k.kind == TEXT { words += k.text.trim().len() } else { match k.text { "a" | "button" | "input" | "select" | "textarea" => return true, _ => if t.clicky.contains(i) { return true } } }
+        if words > 300 || seen > 200 { return true }
+        i = t.site.dom.after(i, n)
+    }
+    false
+}
+
+/// Where to click an element: the middle of what shows of it. Brings it into view first.
+pub fn Tab.aim(mut t: Tab, n: u32) -> (f32, f32) fails { Trouble } {
+    if !t.site.dom.has(n) || !t.site.dom.is_under(n, ROOT) { fail Trouble { why: "the page has changed since; read it again from 0" } }
+    let gone = Trouble { why: "it is no longer visible; read the page again from 0" }
+    t.show_node(n, false)
+    let .Some((x, y, w, h)) = t.site.rect_of(n) else { fail gone }
+    if w <= 0.0 || h <= 0.0 {
+        // Its content may stick out of it.
+        let c = t.site.dom.after(n, n)
+        while c != 0 { if t.site.rect_of(c) is .Some((a, b, d, e)) { if d > 0.0 && e > 0.0 { return (a + d / 2.0, b + e / 2.0 - t.site.scroll) } }; c = t.site.dom.after(c, n) }
+        fail gone
+    }
+    // A link over two lines has a hole in its middle, so try a few places.
+    let b = t.site.box_of[n.to_u64()]
+    let places: Vec<(f32, f32)> = [(x + w / 2.0, y + h / 2.0)]
+    if t.site.boxes[b.to_u64()].inside == .Inline {
+        let line = t.site.boxes[b.to_u64()].first
+        while line != 0 { for q in t.site.pieces { if q.of == line && q.w > 0.0 { let up = t.site.boxes[line.to_u64()]; places.insert(0, (up.ax + q.x + q.w / 2.0, up.ay + q.y + q.h / 2.0)) ?? (); break } }; line = t.site.boxes[line.to_u64()].next }
+    }
+    places.push((x + std.num.min(w / 4.0, 12.0), y + std.num.min(h / 4.0, 8.0)))
+    for (px, py) in places {
+        let cx = std.num.clamp(px, 1.0, t.site.width - 2.0)
+        let at = t.site.hit(cx, py)
+        if at != 0 && (t.site.dom.is_under(at, n) || t.site.dom.is_under(n, at) || t.is_label_for(at, n)) { return (cx, py - t.site.scroll) }
+    }
+    fail Trouble { why: "something covers it, perhaps a dialog or a cookie notice; use look" }
+}
+
+pub fn Tab.is_label_for(t: Tab, at: u32, n: u32) -> bool {
+    let id = t.site.dom.attr_text(n, "id")
+    let i = at
+    while i != 0 { if t.site.dom.is(i, "label") { return !id.is_empty() && t.site.dom.attr_text(i, "for") == id }; i = t.site.dom.up(i) }
+    false
+}

@@ -1,0 +1,441 @@
+/// Which cookies the browser uses. Only the user decides that, on the command line; an agent can't.
+/// Without a choice it starts with none and forgets all that it gets.
+namespace capillary
+
+pub extern service Vault {
+    fn save(path: [u8], bytes: [u8]) -> i32 = "cap_save"
+    fn unlock(key: [u8], mut data: [u8]) -> i32 = "cap_unlock"
+}
+
+/// The most cookies to hold at once.
+pub const MAX_COOKIES: u64 = 4000
+/// How long to keep what a site meant only for one session, so that a login outlives the program.
+priv const SESSION_S: i64 = 86_400
+
+/// A cookie with all that belongs to it. `until` is in seconds since 1970, or 0 for one session.
+pub struct Baked {
+    pub host: str,
+    pub path: str = "/",
+    pub name: str,
+    pub value: str,
+    /// Whether the hosts below `host` get it too.
+    pub wide: bool = false,
+    pub secure: bool = false,
+    pub hidden: bool = false,
+    pub until: i64 = 0,
+}
+
+pub fn Baked.key(c: Baked) -> str { cookie_key(c.name, c.host, c.path) }
+priv fn cookie_key(name: str, host: str, path: str) -> str { "$name\0$host\0$path" }
+
+/// The `Set-Cookie` line that would make it.
+pub fn Baked.line(c: Baked, now: i64) -> str {
+    let out = "${c.name}=${c.value}; Path=${c.path}"
+    if c.wide { out.push("; Domain=${c.host}") }
+    if c.until != 0 { out.push("; Max-Age=${c.until - now}") }
+    if c.secure { out.push("; Secure") }
+    if c.hidden { out.push("; HttpOnly") }
+    out
+}
+
+priv fn truth(b: bool) -> str { if b { "TRUE" } else { "FALSE" } }
+
+/// Writes cookies in the way of `cookies.txt`, which many programs read.
+pub fn cookies_text(all: Vec<Baked>) -> str {
+    let out = "# Netscape HTTP Cookie File\n"
+    for c in all {
+        if c.value.contains("\t") || c.path.contains("\t") { continue }
+        out.push("${if c.hidden { "#HttpOnly_" } else { "" }}${if c.wide { "." } else { "" }}${c.host}\t${truth(c.wide)}\t${c.path}\t${truth(c.secure)}\t${c.until}\t${c.name}\t${c.value}\n")
+    }
+    out
+}
+
+/// Reads a `cookies.txt`. Lines that make no sense are left out.
+pub fn read_cookies_text(text: str) -> Vec<Baked> {
+    let out: Vec<Baked> = []
+    for raw in split_plain(text.replace("\r", ""), "\n") {
+        let hidden = raw.starts_with("#HttpOnly_")
+        let line = if hidden { raw[10..raw.len()].clone() } else { raw.clone() }
+        if line.starts_with("#") { continue }
+        let f = split_plain(line, "\t")
+        if f.len() != 7 || f[0].is_empty() { continue }
+        out.push(Baked { host: bare(f[0]), wide: f[1] == "TRUE", path: f[2].clone(), secure: f[3] == "TRUE", hidden, until: std.num.parse_i64(f[4]) catch { _ => 0 }, name: f[5].clone(), value: f[6].clone() })
+    }
+    out
+}
+
+/// A host without the dot that stands before those of whole domains.
+priv fn bare(host: str) -> str { (if host.starts_with(".") { host[1..host.len()].clone() } else { host.clone() }).ascii_lower_str() }
+
+// ---- the user's choice ----
+
+/// `source` is `none`, `own`, `file` or the name of a browser. `which` is the file, or the browser's
+/// profile if it isn't the usual one. Only cookies of `sites` are taken; `all` stands for every site.
+pub struct Choice { pub source: str = "none", pub which: str = "", pub sites: Vec<str> = [] }
+
+pub fn Choice.text(c: Choice) -> str {
+    let out = "${c.source}\n${c.which}\n"
+    for s in c.sites { out.push("$s\n") }
+    out
+}
+
+pub fn read_choice(text: str) -> Choice {
+    let l = split_plain(text, "\n")
+    let c = Choice {}
+    if l.len() > 0 && !l[0].is_empty() { c.source = l[0].clone() }
+    if l.len() > 1 { c.which = l[1].clone() }
+    for i in 2..l.len() { if !l[i].is_empty() { c.sites.push(l[i].clone()) } }
+    c
+}
+
+/// Whether the user has allowed cookies of `host`.
+pub fn Choice.allows(c: Choice, host: str) -> bool {
+    for s in c.sites { if s == "all" || s == host || host.ends_with(".$s") { return true } }
+    false
+}
+
+/// A site as the user typed it, without what may stand around its name.
+pub fn site_typed(text: str) -> str fails { Trouble } {
+    if text == "all" { return "all" }
+    let full = if text.contains("://") { text.clone() } else { "https://$text" }
+    let host = if parts_of(full) is .Some(p) { bare(p.host) } else { "" }
+    if !host.contains(".") && host != "localhost" { fail Trouble { why: "\"$text\" is not a site; write it like github.com" } }
+    if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+}
+
+priv fn home_place(variable: str, usual: str) -> str needs { std.sys.Env } {
+    let given = std.sys.Env.var(variable) ?? ""
+    if given.starts_with("/") { given } else { "${std.sys.Env.var("HOME") ?? ""}/$usual" }
+}
+priv fn choice_file() -> str needs { std.sys.Env } { "${home_place("XDG_CONFIG_HOME", ".config")}/capillary/cookies" }
+pub fn own_file() -> str needs { std.sys.Env } { "${home_place("XDG_DATA_HOME", ".local/share")}/capillary/cookies.txt" }
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" })
+}
+
+pub fn chosen() -> Choice needs { std.sys.Env, std.sys.Fs } { read_choice(file_text(choice_file())) }
+
+/// Writes a file for the user's eyes only.
+priv fn save_private(path: str, text: str) needs { Vault, std.sys.Fs } fails { Trouble } {
+    let bad = Trouble { why: "$path could not be written" }
+    let dir = path[0..std.bytes.rfind_byte(path, '/') ?? 0].clone()
+    let above = dir[0..std.bytes.rfind_byte(dir, '/') ?? 0].clone()
+    std.sys.Fs.make_dir_all(above) catch { std.sys.IoError { .. } => fail bad }
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { std.sys.IoError { .. } => {} }
+    if Vault.save(path, text) != 0 { fail bad }
+}
+
+// ---- the browser's own ----
+
+pub fn own_cookies(file: str) -> Vec<Baked> needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let all = read_cookies_text(file_text(file))
+    all.retain({ c => c.until > now })
+    all
+}
+
+/// Works what has changed into the file. Another Capillary may have written to it in the meantime.
+pub fn save_own(file: str, changed: Map<str, Option<Baked>>) needs { Vault, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let all: Vec<Baked> = []
+    for c in own_cookies(file) { if !changed.contains(c.key()) { all.push(c.clone()) } }
+    for (_, one) in changed.entries() {
+        if one is .Some(c) { let kept = c.clone(); if kept.until == 0 { kept.until = now + SESSION_S }; all.push(kept) }
+    }
+    save_private(file, cookies_text(all))?
+}
+
+// ---- other browsers ----
+
+/// A browser whose cookies can be read: where it keeps its profiles, and by which names it may have
+/// left its key with the desktop's keyring. Those without a name are relatives of Firefox.
+priv struct Other { name: str, places: Vec<str>, keys: Vec<str> }
+
+priv fn others() -> Vec<Other> {
+    [
+        Other { name: "firefox", places: [".mozilla/firefox", ".config/mozilla/firefox", "snap/firefox/common/.mozilla/firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"], keys: [] },
+        Other { name: "zen", places: [".config/zen", ".zen", ".var/app/app.zen_browser.zen/.zen"], keys: [] },
+        Other { name: "librewolf", places: [".librewolf", ".config/librewolf/librewolf", ".var/app/io.gitlab.librewolf-community/.librewolf"], keys: [] },
+        Other { name: "chrome", places: [".config/google-chrome", ".var/app/com.google.Chrome/config/google-chrome"], keys: ["chrome"] },
+        Other { name: "chromium", places: [".config/chromium", "snap/chromium/common/chromium", ".var/app/org.chromium.Chromium/config/chromium"], keys: ["chromium"] },
+        Other { name: "brave", places: [".config/BraveSoftware/Brave-Browser", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"], keys: ["brave"] },
+        Other { name: "edge", places: [".config/microsoft-edge", ".var/app/com.microsoft.Edge/config/microsoft-edge"], keys: ["microsoft-edge", "msedge", "chromium", "chrome"] },
+        Other { name: "vivaldi", places: [".config/vivaldi", ".var/app/com.vivaldi.Vivaldi/config/vivaldi"], keys: ["vivaldi", "chrome", "chromium"] },
+        Other { name: "opera", places: [".config/opera", ".var/app/com.opera.Opera/config/opera"], keys: ["opera", "chromium", "chrome"] },
+    ]
+}
+
+pub fn browser_names() -> str { let out = ""; for o in others() { if !out.is_empty() { out.push(", ") }; out.push(o.name) }; out }
+
+/// The profile that a relative of Firefox opens by itself, going by its `profiles.ini`.
+pub fn usual_profile(ini: str) -> str {
+    let (section, path, installed, marked, first) = ("", "", "", "", "")
+    let lines = split_plain(ini.replace("\r", ""), "\n")
+    for l in lines {
+        if l.starts_with("[") { section = l.clone(); path = ""; continue }
+        if section.starts_with("[Install") && l.starts_with("Default=") && installed.is_empty() { installed = l[8..l.len()].clone() }
+        if section.starts_with("[Profile") && l.starts_with("Path=") { path = l[5..l.len()].clone(); if first.is_empty() { first = path.clone() } }
+    }
+    // The mark may stand before the path or behind it.
+    let marks = false
+    path = ""
+    for l in lines {
+        if l.starts_with("[") { marks = false; path = ""; continue }
+        if l == "Default=1" { marks = true }
+        if l.starts_with("Path=") { path = l[5..l.len()].clone() }
+        if marks && !path.is_empty() && marked.is_empty() { marked = path.clone() }
+    }
+    if !installed.is_empty() { installed } else if !marked.is_empty() { marked } else { first }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Finds the file with a browser's cookies.
+priv fn cookie_store(o: Other, which: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Trouble } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    for place in o.places {
+        let root = "$home/$place"
+        let profile = if !which.is_empty() { which.clone() } else if o.keys.is_empty() { usual_profile(file_text("$root/profiles.ini")) } else { "Default" }
+        if profile.is_empty() { continue }
+        let at = if profile.starts_with("/") { profile } else { "$root/$profile" }
+        let names: Vec<str> = if o.keys.is_empty() { ["cookies.sqlite"] } else { ["Network/Cookies", "Cookies", "../Cookies"] }
+        for name in names { if there("$at/$name") { return "$at/$name" } }
+    }
+    fail Trouble { why: "no cookies of ${o.name} were found${if which.is_empty() { "" } else { " in the profile \"$which\"" }}" }
+}
+
+priv fn number_at(b: [u8], at: u64) -> u64 { b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() }
+priv fn put_number(mut b: Vec<u8>, at: u64, n: u64) { for i in 0..4u64 { b[at + i] = (n >> (24 - i * 8) & 255).to_u8() } }
+
+/// Goes on with the check sum of SQLite's journal over `b`.
+priv fn summed(b: [u8], big: bool, mut x: u64, mut y: u64) {
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        let (p, q) = if big { (number_at(b, i), number_at(b, i + 4)) } else { (length_at(b[i..i + 4]), length_at(b[i + 4..i + 8])) }
+        x = (x + p + y) & 0xFFFF_FFFF
+        y = (y + q + x) & 0xFFFF_FFFF
+        i += 8
+    }
+}
+
+/// Puts what a running browser has only written to its journal so far (`-wal`) into the image of its
+/// database. The journal also knows the true size: Firefox lets the file grow in large steps, and what
+/// the file itself says of its size may be out of date.
+pub fn merge_journal(mut image: Vec<u8>, log: [u8]) -> bool {
+    if image.len() < 100 { return false }
+    let size = number_at(image, 16) >> 16
+    if size == 1 { size = 65536 }
+    if size < 512 || image.len() % size != 0 { return false }
+    let pages = image.len() / size
+    if log.len() >= 32 && number_at(log, 0) | 1 == 0x377F_0683 && number_at(log, 8) == size {
+        let big = log[3] & 1 == 1
+        let (x, y) = (0u64, 0u64)
+        summed(log[0..24], big, mut x, mut y)
+        // Only whole transactions count: what stands behind the last end of one is not used.
+        let ready: Vec<(u64, u64)> = []
+        let at: u64 = 32
+        while x == number_at(log, 24) || at > 32 {
+            if at + 24 + size > log.len() || number_at(log, at + 8) != number_at(log, 16) || number_at(log, at + 12) != number_at(log, 20) { break }
+            summed(log[at..at + 8], big, mut x, mut y)
+            summed(log[at + 24..at + 24 + size], big, mut x, mut y)
+            if x != number_at(log, at + 16) || y != number_at(log, at + 20) { break }
+            ready.push((number_at(log, at), at + 24))
+            let end = number_at(log, at + 4)
+            if end > 0 {
+                if end > 100_000 || end * size > MAX_STORE { return false }
+                pages = end
+                while image.len() < pages * size { image.push(0) }
+                for (page, from) in ready { if page > 0 && page <= pages { for k in 0..size { image[(page - 1) * size + k] = log[from + k] } } }
+                ready = []
+            }
+            at += 24 + size
+        }
+    }
+    image.truncate(pages * size)
+    put_number(mut image, 28, pages)
+    // The size only counts if these two agree. And there is no journal any more.
+    put_number(mut image, 92, number_at(image, 24))
+    image[18] = 1
+    image[19] = 1
+    true
+}
+
+/// The largest database to read.
+priv const MAX_STORE: u64 = 200_000_000
+
+/// Asks a browser's database. The browser may be running and hold it open, so an image in memory is
+/// asked. Nothing is written anywhere.
+priv fn rows_of(path: str, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { Trouble } {
+    let bad = Trouble { why: "the browser's cookies could not be read" }
+    let none: Vec<u8> = []
+    for _ in 0..5 {
+        try {
+            // If the journal began anew in between, the two don't belong together.
+            let before = if there("$path-wal") { std.sys.Fs.read("$path-wal")? } else { none.clone() }
+            let image = std.sys.Fs.read(path)?
+            let log = if there("$path-wal") { std.sys.Fs.read("$path-wal")? } else { none.clone() }
+            let n = std.num.min(before.len(), 32)
+            if log.len() < n || (n == 0 && !log.is_empty()) || before.view_of()[0..n] != log.view_of()[0..n] { continue }
+            if !merge_journal(mut image, log) { break }
+            let db = bsqlite.Database.open_memory(image, .Reader)?
+            defer bsqlite.Database.close(move db)
+            return db.query(sql)?
+        } catch { _ => {} }
+    }
+    fail bad
+}
+
+priv fn cell_text(r: bsqlite.RowSet, row: u64, at: u64) -> str {
+    match r.cell(row, at) { .Some(.Text(b)) => std.text.from_utf8_lossy(b), .Some(.Int(n)) => "$n", _ => "" }
+}
+priv fn cell_number(r: bsqlite.RowSet, row: u64, at: u64) -> i64 { match r.cell(row, at) { .Some(.Int(n)) => n, _ => 0 } }
+
+/// Cookies in containers, private windows or frames inside other sites are not taken.
+priv const FOX: str = "select name, value, host, path, expiry, isSecure, isHttpOnly from moz_cookies where originAttributes = ''"
+priv const CHROME: str = "select name, value, host_key, path, expires_utc, is_secure, is_httponly, encrypted_value from cookies"
+
+/// The keys with which a relative of Chrome may have locked its cookies.
+priv fn keys_for(o: Other) -> Vec<Vec<u8>> needs { std.sys.Process } {
+    let words: Vec<str> = ["peanuts", ""]
+    for name in o.keys {
+        let ask = std.sys.command("secret-tool")
+        ask.args = ["search", "--all", "--unlock", "application", name.clone()]
+        ask.timeout_ns = 60_000_000_000
+        let said = std.sys.run_bytes(ask, 1_000_000) catch { std.sys.IoError { .. } => break }
+        // A keyring may hold several under one name, and only trying tells which one is in use.
+        for l in split_plain(std.text.from_utf8_lossy(said.stdout), "\n") { if l.starts_with("secret = ") { let word = l[9..l.len()].clone(); if !words.contains(word) { words.push(word) } } }
+    }
+    let out: Vec<Vec<u8>> = []
+    for w in words {
+        // PBKDF2 with a single round comes down to this.
+        let long = std.crypto.hmac_sha1(w, b"saltysalt\x00\x00\x00\x01")
+        out.push(long[0..16].to_vec())
+    }
+    out
+}
+
+/// Opens a locked value, or answers nothing if no key fits. Newer versions put a hash of the host first,
+/// which tells for certain.
+pub fn unlock_value(locked: [u8], host: str, keys: Vec<Vec<u8>>) -> Option<str> needs { Vault } {
+    if locked.len() < 19 || locked[0] != 'v' || locked[1] != '1' { return .None }
+    let mark = std.crypto.sha256(host)
+    let plain: Option<str> = .None
+    for key in keys {
+        let data = locked[3..locked.len()].to_vec()
+        let n = Vault.unlock(key, mut data)
+        if n < 0 { continue }
+        let size = n.to_u64()
+        if size >= 32 && std.crypto.ct_eq(data.view_of()[0..32], mark) { return .Some(std.text.from_utf8_lossy(data.view_of()[32..size])) }
+        if plain is .None && std.bytes.is_valid_utf8(data.view_of()[0..size]) { plain = .Some(std.text.from_utf8_lossy(data.view_of()[0..size])) }
+    }
+    plain
+}
+
+/// The cookies that the user has chosen. `shut` becomes the number of those that no key opens.
+pub fn cookies_for(c: Choice, mut shut: u64) -> Vec<Baked> needs { Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    let now = std.time.wall_ns() / 1_000_000_000
+    let out: Vec<Baked> = []
+    match c.source {
+        "none" => return out,
+        "own" => return own_cookies(own_file()),
+        "file" => {
+            if !there(c.which) { fail Trouble { why: "${c.which} is not there" } }
+            for one in read_cookies_text(file_text(c.which)) { if c.allows(one.host) && (one.until == 0 || one.until > now) { out.push(one.clone()) } }
+            return out
+        },
+        _ => {},
+    }
+    for o in others() {
+        if o.name != c.source { continue }
+        let fox = o.keys.is_empty()
+        let rows = rows_of(cookie_store(o, c.which)?, if fox { FOX } else { CHROME })?
+        let keys: Vec<Vec<u8>> = []
+        shut = 0
+        for i in 0..rows.len() {
+            let host = cell_text(rows, i, 2)
+            if !c.allows(bare(host)) { continue }
+            let t = cell_number(rows, i, 4)
+            // Thousandths of a second in newer versions of the one, and millionths since 1601 in the other.
+            let until = if !fox { if t == 0 { 0 } else { t / 1_000_000 - 11_644_473_600 } } else if t > 100_000_000_000 { t / 1000 } else { t }
+            if until != 0 && until <= now { continue }
+            let value = cell_text(rows, i, 1)
+            if !fox && value.is_empty() {
+                if rows.cell(i, 7) is .Some(.Blob(locked)) {
+                    if !locked.is_empty() {
+                        if keys.is_empty() { keys = keys_for(o) }
+                        let .Some(plain) = unlock_value(locked, host, keys) else { shut += 1; continue }
+                        value = plain
+                    }
+                }
+            }
+            out.push(Baked { host: bare(host), wide: host.starts_with("."), path: cell_text(rows, i, 3), name: cell_text(rows, i, 0), value, secure: cell_number(rows, i, 5) != 0, hidden: cell_number(rows, i, 6) != 0, until })
+        }
+        if shut > 0 && out.is_empty() { fail Trouble { why: "${o.name} has locked its cookies with a key that could not be had; this needs secret-tool (libsecret) and an open keyring" } }
+        return out
+    }
+    fail Trouble { why: "\"${c.source}\" is no browser that Capillary can read; it knows ${browser_names()}" }
+}
+
+// ---- on the command line ----
+
+priv fn told(c: Choice) -> str {
+    let sites = ""
+    for s in c.sites { if !sites.is_empty() { sites.push(", ") }; sites.push(if s == "all" { "every site" } else { s }) }
+    match c.source {
+        "none" => "Cookies: none. Capillary starts without any and forgets those it gets.",
+        "own" => "Cookies: its own. Logins made in Capillary are kept.",
+        "file" => "Cookies: from ${c.which}, for $sites.",
+        _ => "Cookies: from ${c.source}${if c.which.is_empty() { "" } else { " (${c.which})" }}, for $sites.",
+    }
+}
+
+/// `capillary cookies ...`: shows or changes the choice, and answers what to print.
+pub fn cookie_command(args: [str]) -> str needs { Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    if args.is_empty() { return told(chosen()) }
+    let c = Choice {}
+    let at = args[0].find(":") ?? args[0].len()
+    c.source = args[0][0..at].clone()
+    if at < args[0].len() { c.which = args[0][at + 1..args[0].len()].clone() }
+    if c.source == "forget" {
+        if there(own_file()) { std.sys.Fs.remove(own_file()) catch { std.sys.IoError { .. } => fail Trouble { why: "${own_file()} could not be removed" } } }
+        return "Capillary's own cookies are gone."
+    }
+    let rest: u64 = 1
+    if c.source == "file" {
+        if args.len() < 2 { fail Trouble { why: "write it as: capillary cookies file PATH SITE..." } }
+        c.which = std.sys.Fs.resolve(args[1]) catch { std.sys.IoError { .. } => fail Trouble { why: "${args[1]} is not there" } }
+        rest = 2
+    }
+    for i in rest..args.len() { c.sites.push(site_typed(args[i])?) }
+    if c.source == "none" || c.source == "own" {
+        if !c.sites.is_empty() { fail Trouble { why: "\"${c.source}\" takes no sites" } }
+    } else if c.sites.is_empty() { fail Trouble { why: "name the sites whose cookies may be used, such as: capillary cookies ${args[0]} github.com" } }
+    let shut: u64 = 0
+    let found = cookies_for(c, mut shut)?
+    save_private(choice_file(), c.text())?
+    let out = told(c)
+    if c.source != "none" { out.push(" There ${if found.len() == 1 { "is 1" } else { "are ${found.len()}" }} now.") }
+    if shut > 0 { out.push(" Another $shut can't be unlocked with the keys in your keyring.") }
+    if c.source != "none" && c.source != "own" { out.push("\nWhoever uses this Capillary, agents too, acts as you on these sites.") }
+    out.push("\nA Capillary that already runs goes on as before until it is started again.")
+    out
+}
+
+/// `capillary login SITE`: the user logs in in a window, and the login is kept.
+pub fn login(site: str, local: bool) -> str
+    needs { Vault, http.Client, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError }
+{
+    let c = chosen()
+    if c.source == "none" { save_private(choice_file(), Choice { source: "own" }.text())? } else if c.source != "own" {
+        fail Trouble { why: "cookies come from ${c.source} now, so log in there; or run: capillary cookies own" }
+    }
+    let b = Browser.new(local)?
+    defer b.close()
+    let _ = b.obey(Command { name: "window" })?
+    std.sys.Stdio.eprintln("Log in, then close the window.")
+    let _ = b.obey(Command { name: "open", text: site.clone() })?
+    while b.is_shown() { std.sys.Clock.sleep(std.time.millis(400)) }
+    b.save()?
+    "Capillary has ${own_cookies(own_file()).len()} cookies of its own now."
+}

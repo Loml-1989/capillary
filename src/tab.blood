@@ -1,0 +1,958 @@
+/// A page that is open for real: with its style sheets, pictures and scripts, and somebody who clicks.
+///
+/// Nothing in here runs scripts. What a page's scripts are to be told waits in `todo`, and `next` hands
+/// it out, since a script calls back into the tab, which must be at home then.
+namespace capillary
+
+/// What a file is for.
+pub enum Want { Page, Sheet { url: str }, Script { at: u64 }, Module { url: str }, Picture { at: u32 }, Call { id: i64 }, Loose { node: u32 } }
+pub struct Load { pub want: Want, pub url: str, pub method: str = "GET", pub headers: Vec<(str, str)> = [], pub body: str = "", pub hops: u64 = 0, pub since: u64 = 0 }
+
+pub struct Css { pub state: u8 = 0, pub text: str = "", pub imports: Vec<str> = [], pub nodes: Vec<u32> = [] }
+/// `mode` is 0 for scripts that wait their turn, 1 for those that wait for the page, 2 for those that don't
+/// wait. `state` is 0 on its way, 1 here, 2 done.
+pub struct Script { pub node: u32, pub url: str, pub text: str = "", pub module: bool = false, pub mode: u8 = 0, pub state: u8 = 0, pub deps: Vec<str> = [], pub outside: bool = false }
+pub struct Module { pub state: u8 = 0, pub text: str = "", pub deps: Vec<str> = [] }
+
+/// What follows when the page doesn't object to an event.
+pub enum Then { Nothing, Focus { node: u32 }, Undo, Act { node: u32 }, Submit { form: u32, button: u32 }, Leave, Down { node: u32, x: f32, y: f32 }, Insert { text: str }, Key { key: str }, Set { node: u32, text: str } }
+
+pub enum Step {
+    Rest,
+    Close,
+    Open,
+    Run { text: str, name: str, module: bool, node: u32, at: u64 },
+    Call { what: i32, a: i64, b: i64, s: str, then: Then },
+}
+
+pub struct Arrival { pub url: str, pub status: u16, pub kind: str, pub body: Vec<u8> }
+
+/// How a new address enters the history.
+pub const PUSH: u8 = 0
+pub const REPLACE: u8 = 1
+pub const BACK: u8 = 3
+pub const FORWARD: u8 = 4
+
+pub linear struct Tab {
+    pub site: Site,
+    pub url: str,
+    pub base: str,
+    pub status: u16,
+    pub jar: http.CookieJar,
+    pub local: bool,
+    pub now: u64,
+    pub out: Vec<Ask>,
+    pub loads: Map<u64, Load>,
+    pub last_load: u64,
+    pub css: Map<str, Css>,
+    pub extra: Map<u32, str>,
+    pub css_mark: u64,
+    /// The sheets that stand in shadows, by what they say, with their numbers.
+    pub shades: Map<u64, u32>,
+    pub bases: Vec<str>,
+    /// What the sheet was read from, after the size of the window, and whether all must be read anew.
+    pub sources: Vec<str>,
+    pub css_whole: bool,
+    /// The sheets that scripts made, and which of them the page and its shadows use.
+    pub made_sheets: Vec<str>,
+    pub adopted: Map<u32, Vec<u32>>,
+    pub css_dirty: bool,
+    pub scripts: Vec<Script>,
+    pub met: Map<u32, bool>,
+    pub modules: Map<str, Module>,
+    pub imports: Vec<(i64, str)>,
+    pub import_map: Vec<(str, str)>,
+    pub arrived: Vec<Arrival>,
+    pub todo: Vec<Step>,
+    /// Whether scripts can run, and how far the page has told them it is.
+    pub js: bool,
+    pub ready: u8,
+    /// Whether the page would stand in a tab of its own, which it may close, and the same for the next.
+    pub apart: bool,
+    pub apart_next: bool,
+    pub ready_at: u64,
+    /// When the last order began.
+    pub acted: u64,
+    pub began: u64,
+    pub changed: u64,
+    pub scanned: u64,
+    pub laid: u64,
+    pub laid_cost: u64,
+    pub laid_at: u64,
+    pub laid_in_turn: u64,
+    /// How often and for how many nanoseconds sheets were read and the page was laid out.
+    pub spent: [u64; 3],
+    pub nav_mode: u8,
+    pub past: Vec<str>,
+    pub future: Vec<str>,
+    /// How far pages were scrolled when they were left, and where the one that is open was.
+    pub places: Map<str, f32>,
+    pub restore: f32,
+    pub zoom: f32,
+    pub hand: Hand,
+    pub undo: Vec<(u32, bool, u32)>,
+    pub clicky: Map<u32, bool>,
+    pub dialog: str,
+    pub log: Vec<str>,
+    pub said: str,
+    pub failed: str,
+    pub watching: bool,
+    pub stores: Map<str, Vec<(str, str)>>,
+    /// Cookies that sites have set since the browser last asked, each as host, path, whether over HTTPS, and line.
+    pub news: Vec<str>,
+    /// When the user last clicked or pressed a key.
+    pub touched: u64,
+    /// Where the drop is, and where it came from.
+    pub x: f32,
+    pub y: f32,
+    pub from_x: f32,
+    pub from_y: f32,
+    pub moved: u64,
+    /// A click that waits until the drop is there.
+    pub later: Vec<(f32, f32)>,
+    pub shown: bool,
+    /// The element to scroll to as soon as the page is laid out.
+    pub wish: str,
+}
+
+pub fn Tab.new(local: bool, width: f32, height: f32) -> Tab needs { std.sys.Random } fails { std.sys.IoError } {
+    let jar = http.CookieJar.new(http.CookieJarLimits { max_cookies: MAX_COOKIES })?
+    Tab {
+        site: Site.new(Fonts.open(), width, height), url: "about:blank", base: "about:blank", status: 0, jar: move jar, local, now: 0, out: [], loads: Map.new<u64, Load>(), last_load: 0,
+        css: Map.new<str, Css>(), extra: Map.new<u32, str>(), css_mark: 0, shades: Map.new<u64, u32>(), bases: [], sources: [], css_whole: false, made_sheets: [], adopted: Map.new<u32, Vec<u32>>(), css_dirty: true, scripts: [], met: Map.new<u32, bool>(), modules: Map.new<str, Module>(), imports: [], import_map: [],
+        arrived: [], todo: [], js: false, apart: false, apart_next: false, ready: 2, ready_at: 0, acted: 0, began: 0, changed: 0, scanned: 0, laid: 0, laid_cost: 0, laid_at: 0, laid_in_turn: 0, spent: [0, 0, 0], nav_mode: PUSH, past: [], future: [], places: Map.new<str, f32>(), restore: 0.0, zoom: 1.0, hand: Hand {}, undo: [], clicky: Map.new<u32, bool>(),
+        dialog: "", log: [], said: "", failed: "", watching: false, stores: Map.new<str, Vec<(str, str)>>(), news: [], touched: 0, x: width / 2.0, y: height / 2.0, from_x: width / 2.0, from_y: height / 2.0, moved: 0, later: [], shown: false, wish: "",
+    }
+}
+
+pub fn Tab.close(move t: Tab) { let Tab { site, .. } = move t; site.close() }
+
+// ---- fetching ----
+
+/// Sends for a file. Returns false if it can't be asked for.
+pub fn Tab.fetch(mut t: Tab, move l: Load) -> bool needs { std.sys.Clock } {
+    let .Some(to) = parts_of(l.url) else { return false }
+    let page = l.want is .Page
+    let here = parts_of(t.url) ?? Parts {}
+    let near = same_site(here.host, to.host)
+    let headers = l.headers.clone()
+    let accept = match l.want {
+        .Page => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",
+        .Sheet { .. } => "text/css,*/*;q=0.1",
+        .Picture { .. } | .Loose { .. } => "image/webp,image/png,image/svg+xml,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+        _ => "*/*",
+    }
+    let has = false
+    for (k, _) in headers { if k.eq_ignore_ascii_case("accept") { has = true } }
+    if !has { headers.push(("Accept", accept)) }
+    if is_web(t.url) {
+        headers.push(("Referer", if here.origin() == to.origin() { without_hash(t.url) } else { "${here.origin()}/" }))
+        let calls = l.want is .Call { .. }
+        if (calls && here.origin() != to.origin()) || l.method != "GET" { headers.push(("Origin", here.origin())) }
+    }
+    // Only the site itself gets its cookies, so nobody can follow the agent around or act in its name.
+    let cookies = if near || (page && l.method == "GET") { t.jar.cookie_header(to.host, "${to.path}${to.query}", to.scheme == "https", now_s()) ?? "" } else { "" }
+    let limit: u64 = if page { 30_000 } else { 20_000 }
+    let .Some(ask) = request_for(l.url, l.method, headers, l.body, cookies, limit) else { return false }
+    t.last_load += 1
+    l.since = t.now
+    t.loads.insert(t.last_load, move l)
+    t.out.push(Ask { id: t.last_load, ask: move ask })
+    true
+}
+
+/// Whether anything is on its way that the page is waiting for.
+pub fn Tab.is_loading(t: Tab) -> bool { !t.loads.is_empty() || !t.arrived.is_empty() || !t.out.is_empty() }
+
+/// Goes to another address.
+pub fn Tab.go(mut t: Tab, to: str, method: str, body: str, mode: u8) needs { std.sys.Clock } {
+    let url = if parts_of(to) is .Some(p) { p.text() } else { to.clone() }
+    let clean = without_hash(url)
+    if method == "GET" && mode == PUSH && clean == without_hash(t.url) && clean.len() < url.len() { t.jump(url); return }
+    // A page that is still on its way is given up.
+    t.forget_loads(true)
+    t.nav_mode = mode
+    if url == "about:blank" { t.arrived.push(Arrival { url: url.clone(), status: 200, kind: "text/html", body: [] }); return }
+    if data_of(url) is .Some((kind, bytes)) { t.arrived.push(Arrival { url: url.clone(), status: 200, kind, body: bytes }); return }
+    let headers: Vec<(str, str)> = []
+    if method == "POST" { headers.push(("Content-Type", "application/x-www-form-urlencoded")) }
+    if !t.fetch(Load { want: .Page, url: url.clone(), method: method.clone(), body: body.clone(), headers }) { t.failed = "the address is not one this browser can open: $url" }
+}
+
+/// How many of them to note at most.
+priv const MAX_NEWS: u64 = 1000
+
+/// Takes a cookie that a site sets, and notes it for the browser.
+pub fn Tab.keep_cookie(mut t: Tab, from: Parts, line: str) needs { std.sys.Clock } {
+    let secure = from.scheme == "https"
+    if t.jar.store_set_cookie(from.host, from.path, secure, line, now_s()) && t.news.len() < 4 * MAX_NEWS {
+        t.news.push(from.host.clone()); t.news.push(from.path.clone()); t.news.push(if secure { "1" } else { "" }); t.news.push(line.replace("\0", ""))
+    }
+}
+
+/// Goes to a place on the same page.
+pub fn Tab.jump(mut t: Tab, url: str) {
+    if t.js { t.todo.push(Step.Call { what: 13, a: 0, b: 0, s: "location.href=${quoted(url)};0", then: .Nothing }); return }
+    t.url = url.clone()
+    let at = url.find("#") ?? url.len()
+    if at + 1 < url.len() { t.show_id(url[at + 1..url.len()].clone()) }
+}
+
+pub fn Tab.forget_loads(mut t: Tab, only_page: bool) {
+    let gone: Vec<u64> = []
+    t.loads.for_each { id, l => if !only_page || l.want is .Page { gone.push(id) } }
+    for id in gone { t.loads.remove(id) }
+    if !only_page { t.out = [] }
+}
+
+/// Takes what came back from the network.
+pub fn Tab.take(mut t: Tab, move g: Got) needs { std.sys.Clock } {
+    let .Some(l) = t.loads.remove(g.id) else { return }
+    t.changed = t.now
+    let to = parts_of(l.url) ?? Parts {}
+    let here = parts_of(t.url) ?? Parts {}
+    let page = l.want is .Page
+    if page || same_site(here.host, to.host) {
+        for c in g.cookies { t.keep_cookie(to, c) }
+    }
+    if g.status == 0 { t.lose(move l, g.why); return }
+    if http.is_redirect(g.status) && !g.place.is_empty() {
+        let .Some(next) = join_url(l.url, g.place) else { t.lose(move l, "the site redirects to an address this browser can't open"); return }
+        if l.hops >= 10 || !is_web(next) { t.lose(move l, "the site redirects in circles"); return }
+        if g.status != 307 && g.status != 308 && l.method != "HEAD" { l.method = "GET"; l.body = "" }
+        if !l.body.is_empty() && to.scheme == "https" && next.starts_with("http:") { t.lose(move l, "the site wants the form sent on without encryption"); return }
+        l.url = if next.contains("#") { next } else { "$next${to.hash}" }
+        l.hops += 1
+        let lost = Load { want: l.want.clone(), url: l.url.clone() }
+        if !t.fetch(move l) { t.lose(move lost, "the site redirects to an address this browser can't open") }
+        return
+    }
+    let good = g.status >= 200 && g.status < 300
+    match l.want {
+        .Page => t.arrived.push(Arrival { url: l.url.clone(), status: g.status, kind: g.kind.clone(), body: g.body }),
+        .Sheet { url } => t.take_sheet(url, l.url, if good { decode_text(g.body, g.kind) } else { "" }, good),
+        .Script { at } => if good { t.take_script(at, decode_text(g.body, g.kind)) } else { t.lose(move l, "status ${g.status}") },
+        .Module { url } => if good { t.take_module(url, l.url, decode_text(g.body, g.kind)) } else { t.lose(move l, "status ${g.status}") },
+        .Picture { at } => { let ok = good && t.site.take_picture(at, g.body); if !ok { t.site.assets[at.to_u64() - 1].state = 3 }; t.picture_done(at, ok) },
+        .Loose { node } => t.tell_node(node, if good { "load" } else { "error" }),
+        .Call { id } => {
+            // Another site's answer is only for pages that it allows.
+            let open = true
+            if here.origin() != to.origin() {
+                open = false
+                for (k, v) in g.headers { if k == "access-control-allow-origin" && (v.trim() == "*" || v.trim() == here.origin()) { open = true } }
+            }
+            if !open { t.note("blocked by the other site's rules: ${l.url}"); t.lose(move l, ""); return }
+            let head = ""
+            for (k, v) in g.headers { head.push("$k: $v\n") }
+            t.todo.push(Step.Call { what: 8, a: id, b: g.status.to_i64(), s: "${l.url}\0$head\0${decode_text(g.body, g.kind)}", then: .Nothing })
+        },
+    }
+}
+
+/// Deals with a file that didn't come.
+pub fn Tab.lose(mut t: Tab, move l: Load, why: str) needs { std.sys.Clock } {
+    if !why.is_empty() { t.note("${l.url}: $why") }
+    match l.want {
+        .Page => t.failed = why.clone(),
+        .Sheet { url } => t.take_sheet(url, url, "", false),
+        .Script { at } => { if at < t.scripts.len() { t.scripts[at].state = 2; t.tell_node(t.scripts[at].node, "error") } },
+        .Module { url } => t.modules.insert(url, Module { state: 2 }),
+        .Picture { at } => { t.site.assets[at.to_u64() - 1].state = 3; t.picture_done(at, false) },
+        .Loose { node } => t.tell_node(node, "error"),
+        .Call { id } => t.todo.push(Step.Call { what: 8, a: id, b: 0, s: "${l.url}\0\0", then: .Nothing }),
+    }
+}
+
+pub fn Tab.note(mut t: Tab, text: str) {
+    if t.log.len() < 200 { t.log.push(text[0..text.floor_char_boundary(600)].clone()) }
+}
+
+/// Lets a script know what became of an element's file.
+pub fn Tab.tell_node(mut t: Tab, node: u32, what: str) {
+    if t.js && node != 0 { t.todo.push(Step.Call { what: 4, a: node.to_i64(), b: 0, s: what.clone(), then: .Nothing }) }
+}
+
+pub fn Tab.picture_done(mut t: Tab, at: u32, ok: bool) {
+    t.site.dom.version += 1
+    if !t.js { return }
+    let nodes: Vec<u32> = []
+    for (n, i) in t.site.pictures.entries() { if i == at { nodes.push(n) } }
+    for n in nodes { t.tell_node(n, if ok { "load" } else { "error" }) }
+}
+
+// ---- opening a page ----
+
+priv fn without_page(mut t: Tab) {
+    t.forget_loads(false)
+    t.css = Map.new<str, Css>()
+    t.extra = Map.new<u32, str>()
+    t.scripts = []
+    t.met = Map.new<u32, bool>()
+    t.modules = Map.new<str, Module>()
+    t.imports = []
+    t.import_map = []
+    t.todo = []
+    t.undo = []
+    t.clicky = Map.new<u32, bool>()
+    t.wish = ""
+    t.watching = false
+    t.site.dom = Dom.new()
+    t.let_go()
+    t.touched = 0
+    t.site.sheet = Sheet {}
+    t.site.styles = Styles {}
+    t.site.boxes = []
+    t.site.pieces = []
+    t.site.box_of = []
+    t.site.assets = []
+    t.site.asset_ids = Map.new<str, u32>()
+    t.site.pictures = Map.new<u32, u32>()
+    t.site.densities = Map.new<u32, f32>()
+    t.site.scroll = 0.0
+}
+
+/// Starts on the page that has arrived. Returns whether it has scripts.
+pub fn Tab.begin(mut t: Tab, move a: Arrival) -> bool needs { std.sys.Clock } {
+    if is_web(t.url) { if t.places.len() > 100 { t.places = Map.new<str, f32>() }; t.places.insert(t.url.clone(), t.site.scroll) }
+    t.restore = if t.nav_mode == BACK || t.nav_mode == FORWARD || (t.nav_mode == REPLACE && a.url == t.url) { t.places.lookup(a.url) ?? 0.0 } else { 0.0 }
+    if t.nav_mode == PUSH && t.url != a.url { t.future = [] }
+    if (t.nav_mode == PUSH || t.nav_mode == FORWARD) && is_web(t.url) && t.url != a.url { if t.past.len() >= 50 { let _ = t.past.remove(0) ?? "" }; t.past.push(t.url.clone()) }
+    without_page(mut t)
+    t.url = a.url.clone()
+    t.status = a.status
+    let size = a.body.len()
+    let kind = a.kind.clone()
+    let source = if kind.contains("html") || (kind.is_empty() && std.bytes.starts_with(std.bytes.trim_ascii_start(a.body.view_of()), "<")) { decode_text(a.body, kind) } else if kind.starts_with("image/") {
+        "<body style='margin:0;background:#222'><img src='${escaped(a.url)}' style='display:block;margin:auto;max-width:100%'>"
+    } else if kind.is_empty() || kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") || kind.contains("javascript") {
+        "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>${escaped(decode_text(a.body, kind))}</pre>"
+    } else { "<p>(This is not text but ${escaped(kind)}, $size bytes.)</p>" }
+    t.site.dom.read_html(ROOT, source, true)
+    t.site.dom.quirks = !source[0..source.floor_char_boundary(std.num.min(source.len(), 2000))].clone().ascii_lower_str().contains("<!doctype")
+    t.base = t.url.clone()
+    let b = t.site.dom.find(ROOT, "base")
+    if b != 0 { if join_url(t.url, t.site.dom.attr_text(b, "href")) is .Some(u) { if is_web(u) { t.base = u } } }
+    t.began = t.now
+    t.changed = t.now
+    t.ready = 0
+    t.apart = t.apart_next
+    t.apart_next = false
+    t.scanned = 0
+    t.css_mark = 0
+    t.shades = Map.new<u64, u32>()
+    t.bases = []
+    t.sources = []
+    t.made_sheets = []
+    t.adopted = Map.new<u32, Vec<u32>>()
+    t.css_dirty = true
+    let scripts = false
+    let n = t.site.dom.after(ROOT, ROOT)
+    while n != 0 {
+        if t.site.dom.is(n, "script") { scripts = true; break }
+        for a in t.site.dom.nodes[n.to_u64()].attrs { if a.name.starts_with("on") && !a.value.is_empty() { scripts = true } }
+        n = t.site.dom.after(n, ROOT)
+    }
+    t.js = scripts
+    if !scripts { t.open_noscripts() }
+    t.scan()
+    let hash = t.url.find("#") ?? t.url.len()
+    if hash + 1 < t.url.len() { t.show_id(t.url[hash + 1..t.url.len()].clone()) }
+    scripts
+}
+
+pub fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace("'", "&#39;") }
+
+/// Without scripts, what a page has for that case counts.
+pub fn Tab.open_noscripts(mut t: Tab) {
+    let all: Vec<u32> = []
+    let n = t.site.dom.after(ROOT, ROOT)
+    while n != 0 { if t.site.dom.is(n, "noscript") { all.push(n) }; n = t.site.dom.after(n, ROOT) }
+    for n in all {
+        let text = t.site.dom.words(n)
+        t.site.dom.clear(n)
+        t.site.dom.read_html(n, text, false)
+        t.site.dom.nodes[n.to_u64()].text = "span"
+    }
+}
+
+/// Looks through the page for what it needs: sheets, scripts and pictures that weren't there before.
+pub fn Tab.scan(mut t: Tab) needs { std.sys.Clock } {
+    if t.scanned == t.site.dom.version { return }
+    t.scanned = t.site.dom.version
+    t.changed = t.now
+    let mark: u64 = 7
+    let n = t.site.dom.after_deep(ROOT)
+    while n != 0 {
+        if t.site.dom.nodes[n.to_u64()].kind == ELEMENT {
+            match t.site.dom.nodes[n.to_u64()].text {
+                "style" => {
+                    let first = t.site.dom.nodes[n.to_u64()].first
+                    let size = if first == 0 { 0u64 } else { t.site.dom.nodes[first.to_u64()].text.len() }
+                    if t.site.dom.hosts.is_empty() || t.site.dom.is_in(n, ROOT) { mark = stir(mark, n.to_u64() << 32 | size) }
+                    if first != 0 && !t.met.contains(n) { t.met.insert(n, true); let text = t.site.dom.words(n); t.want_imports(text, t.base.clone()) }
+                },
+                "link" => {
+                    let rel = t.site.dom.attr_text(n, "rel").ascii_lower_str()
+                    if rel.contains("stylesheet") && !rel.contains("alternate") && t.site.dom.attr(n, "disabled") is .None {
+                        if join_url(t.base, t.site.dom.attr_text(n, "href")) is .Some(url) {
+                            if t.site.dom.hosts.is_empty() || t.site.dom.is_in(n, ROOT) { mark = stir(mark, n.to_u64() << 32 | url.len()) }
+                            t.want_sheet(url, n)
+                        }
+                    }
+                },
+                "script" => if !t.met.contains(n) { t.met.insert(n, true); t.meet_script(n) },
+                "img" => t.meet_picture(n),
+                "input" => if t.site.dom.attr_text(n, "type") == "image" { t.meet_picture(n) },
+                "video" => if t.site.dom.attr(n, "poster") is .Some(_) { t.meet_picture(n) },
+                _ => {},
+            }
+        }
+        n = t.site.dom.after_deep(n)
+    }
+    if mark != t.css_mark { t.css_mark = mark; t.css_dirty = true }
+}
+
+// ---- style sheets ----
+
+pub fn Tab.want_sheet(mut t: Tab, url: str, node: u32) needs { std.sys.Clock } {
+    if t.css.get_view(url) is .Some(c) {
+        if node == 0 || c.nodes.contains(node) { return }
+        let done = c.state != 0
+        let c = t.css.remove(url) ?? Css {}
+        c.nodes.push(node)
+        t.css.insert(url.clone(), c)
+        if done { t.tell_node(node, "load") }
+        return
+    }
+    let nodes: Vec<u32> = if node == 0 { [] } else { [node] }
+    t.css.insert(url.clone(), Css { nodes })
+    if data_of(url) is .Some((_, bytes)) { t.take_sheet(url, t.base.clone(), std.text.from_utf8_lossy(bytes), true); return }
+    if !t.fetch(Load { want: .Sheet { url: url.clone() }, url: url.clone() }) { t.take_sheet(url, url, "", false) }
+}
+
+/// The sheets that this text asks for with `@import`, which only may stand at its start.
+pub fn Tab.imports_of(t: Tab, text: str, base: str) -> Vec<str> {
+    if !text.contains("@import") { return [] }
+    let s = Sheet { width: t.site.width, height: t.site.height }
+    s.read(text[0..text.find("{") ?? text.len()].clone())
+    let out: Vec<str> = []
+    for i in s.imports { if join_url(base, i) is .Some(u) { out.push(u) } }
+    out
+}
+
+pub fn Tab.want_imports(mut t: Tab, text: str, base: str) needs { std.sys.Clock } { for u in t.imports_of(text, base) { t.want_sheet(u, 0) } }
+
+pub fn Tab.take_sheet(mut t: Tab, url: str, from: str, text: str, ok: bool) needs { std.sys.Clock } {
+    let c = t.css.remove(url) ?? Css {}
+    c.state = 1
+    let imports = t.imports_of(text, from)
+    c.text = with_whole_urls(text, from)
+    c.imports = imports.clone()
+    let nodes = c.nodes.clone()
+    t.css.insert(url.clone(), c)
+    t.css_dirty = true
+    t.site.dom.version += 1
+    for u in imports { t.want_sheet(u, 0) }
+    for n in nodes { t.tell_node(n, if ok { "load" } else { "error" }) }
+}
+
+/// Writes out the addresses in `url()`, which count from the sheet and not from the page.
+pub fn with_whole_urls(text: str, base: str) -> str {
+    if !text.contains("url(") { return text.clone() }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len() + 1000)
+    let i: u64 = 0
+    while i < b.len() {
+        let at = std.bytes.find(b, i, b.len(), "url(")
+        if at + 4 > b.len() { break }
+        let end = skip_one(b, at + 3)
+        out.push_bytes(b[i..at + 4])
+        let inner = if end > at + 5 { unquote(text[at + 4..end - 1].trim()) } else { "" }
+        if inner.starts_with("data:") || inner.starts_with("#") || inner.is_empty() { out.push_bytes(b[at + 4..end]) } else {
+            out.push_str("\"")
+            out.push_str((join_url(base, inner) ?? inner).replace("\"", "%22"))
+            out.push_str("\")")
+        }
+        i = std.num.max(end, at + 4)
+    }
+    out.push_bytes(b[i..b.len()])
+    out.into_str_lossy()
+}
+
+/// Reads the sheets in the order in which they stand on the page. Where new ones only follow those that
+/// were read before, as they do when scripts add them one by one, just these are read.
+pub fn Tab.read_sheets(mut t: Tab) {
+    t.css_dirty = false
+    let wide = "${t.site.width} ${t.site.height}"
+    // Each source: a node with a style, an address, or a sheet that a script made.
+    let all: Vec<(str, u32, u32, str)> = []
+    let n = t.site.dom.after(ROOT, ROOT)
+    while n != 0 {
+        if t.site.dom.nodes[n.to_u64()].kind == ELEMENT {
+            let name = t.site.dom.nodes[n.to_u64()].text
+            if name == "style" || name == "link" {
+                let media = t.site.dom.attr_text(n, "media")
+                if media.is_empty() || media_holds(media, t.site.width, t.site.height) {
+                    if name == "style" {
+                        let first = t.site.dom.nodes[n.to_u64()].first
+                        let size = if first == 0 { 0u64 } else { t.site.dom.nodes[first.to_u64()].text.len() }
+                        let more = if t.extra.get_view(n) is .Some(m) { m.len() } else { 0u64 }
+                        all.push(("s$n $first $size $more", n, 0u32, ""))
+                    } else if t.site.dom.attr_text(n, "rel").ascii_lower_str().contains("stylesheet") && t.site.dom.attr(n, "disabled") is .None {
+                        if join_url(t.base, t.site.dom.attr_text(n, "href")) is .Some(u) { all.push(("u$n $u ${t.css.contains(u)} ${t.css_ready(u)}", 0u32, 0u32, u)) }
+                    }
+                }
+            }
+        }
+        n = t.site.dom.after(n, ROOT)
+    }
+    if t.adopted.get_view(ROOT) is .Some(l) { for k in l { if k > 0 && k.to_u64() <= t.made_sheets.len() { all.push(("m$k", 0u32, k, "")) } } }
+    let known = !t.css_whole && !t.sources.is_empty() && t.sources[0] == wide && t.sources.len() <= all.len() + 1
+    if known { for i in 1..t.sources.len() { if t.sources[i] != all[i - 1].0 { known = false; break } } }
+    t.css_whole = false
+    let s = if known { std.mem.replace(mut t.site.sheet, Sheet {}) } else { Sheet { width: t.site.width, height: t.site.height } }
+    if !known {
+        t.sources = [wide]
+        t.shades = Map.new<u64, u32>()
+        s.read(USER_SHEET)
+        if t.site.dom.quirks { s.read("@layer browser{table{text-align:start;font-weight:normal;font-style:normal;line-height:normal;white-space:normal}}") }
+    }
+    for i in t.sources.len() - 1..all.len() {
+        let (key, node, made, url) = all[i].clone()
+        t.sources.push(key)
+        if node != 0 {
+            let text = t.site.dom.words(node)
+            for u in t.imports_of(text, t.base) { t.read_one(mut s, u, 0) }
+            s.read(with_whole_urls(text, t.base))
+            let more = if t.extra.get_view(node) is .Some(m) { m.to_owned() } else { "" }
+            if !more.is_empty() { s.read(with_whole_urls(more, t.base)) }
+        } else if made != 0 { s.read(with_whole_urls(t.made_sheets[made.to_u64() - 1], t.base)) } else { t.read_one(mut s, url, 0) }
+    }
+    t.site.sheet = move s
+}
+
+/// How many of the files that a sheet consists of are here.
+priv fn Tab.css_ready(t: Tab, url: str) -> u64 {
+    let .Some(c) = t.css.get_view(url) else { return 0 }
+    let sum: u64 = if c.state == 0 { 0 } else { 1 }
+    for u in c.imports { if t.css.get_view(u) is .Some(k) { if k.state != 0 { sum += 1 } } }
+    sum
+}
+
+/// Reads the sheets that stand in shadows. Many elements often share the same, which is read once.
+pub fn Tab.read_shades(mut t: Tab) {
+    t.site.dom.scopes = Map.new<u32, Vec<u32>>()
+    for (shadow, host) in t.site.dom.hosts.entries() {
+        if !t.site.dom.is_under(host, ROOT) { continue }
+        let all: Vec<u32> = []
+        let n = t.site.dom.after(shadow, shadow)
+        while n != 0 {
+            if t.site.dom.is(n, "style") || (t.site.dom.is(n, "link") && t.site.dom.attr_text(n, "rel").ascii_lower_str().contains("stylesheet")) {
+                let media = t.site.dom.attr_text(n, "media")
+                if media.is_empty() || media_holds(media, t.site.width, t.site.height) {
+                    let link = t.site.dom.is(n, "link")
+                    let text = if link { join_url(t.base, t.site.dom.attr_text(n, "href")) ?? "" } else { let more = if t.extra.get_view(n) is .Some(m) { m.to_owned() } else { "" }; "${t.site.dom.words(n)}\n$more" }
+                    let key = if link { 1u64 } else { 2 }
+                    let b: [u8] = text
+                    for c in b { key = (key ^ c.to_u64()).wrapping_mul(0x100000001B3) }
+                    let id = t.shades.lookup(key) ?? 0
+                    if id == 0 && !(link && !t.css.contains(text)) {
+                        id = t.shades.len().to_u32() + 1
+                        t.shades.insert(key, id)
+                        let s = std.mem.replace(mut t.site.sheet, Sheet {})
+                        s.scope = id
+                        if link { t.read_one(mut s, text, 0) } else { for u in t.imports_of(text, t.base) { t.read_one(mut s, u, 0) }; s.read(with_whole_urls(text, t.base)) }
+                        s.scope = 0
+                        t.site.sheet = move s
+                    }
+                    if id != 0 { all.push(id) }
+                }
+            }
+            n = t.site.dom.after(n, shadow)
+        }
+        let own: Vec<u32> = []
+        if t.adopted.get_view(shadow) is .Some(l) { for k in l { own.push(k) } }
+        for k in own {
+            if k == 0 || k.to_u64() > t.made_sheets.len() { continue }
+            let id = t.shades.lookup(k.to_u64()) ?? 0
+            if id == 0 {
+                id = t.shades.len().to_u32() + 1
+                t.shades.insert(k.to_u64(), id)
+                let s = std.mem.replace(mut t.site.sheet, Sheet {})
+                s.scope = id
+                s.read(with_whole_urls(t.made_sheets[k.to_u64() - 1], t.base))
+                s.scope = 0
+                t.site.sheet = move s
+            }
+            all.push(id)
+        }
+        if !all.is_empty() { t.site.dom.scopes.insert(shadow, all) }
+    }
+}
+
+pub fn Tab.read_one(t: Tab, mut s: Sheet, url: str, depth: u64) {
+    if depth > 5 { return }
+    let .Some(c) = t.css.get_view(url) else { return }
+    for u in c.imports { t.read_one(mut s, u, depth + 1) }
+    s.read(c.text)
+}
+
+/// Has the layout up to date. Scripts that measure after every change would wait forever, so for
+/// them it is only done as long as there is time.
+pub fn Tab.freshen(mut t: Tab, in_script: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if t.laid == t.site.dom.version && !t.css_dirty { return }
+    let start = std.sys.Clock.now()
+    if in_script && t.laid != 0 {
+        if t.laid_in_turn > 400_000_000 { return }
+        // On a large page that never stops measuring, old numbers have to do most of the time.
+        if t.spent[2] > 1_500_000_000 && start.saturating_sub(t.laid_at) < t.laid_cost * 6 { return }
+    }
+    if t.scanned != t.site.dom.version { t.scan() }
+    if t.css_dirty { t.read_sheets() }
+    if !t.site.dom.hosts.is_empty() { t.read_shades() }
+    let read = std.sys.Clock.now()
+    t.site.arrange()
+    t.spent = [t.spent[0] + 1, t.spent[1] + read.saturating_sub(start), t.spent[2] + std.sys.Clock.now().saturating_sub(read)]
+    t.laid = t.site.dom.version
+    if !t.wish.is_empty() { let n = t.site.dom.by_id(ROOT, t.wish); if n != 0 { t.show_node(n, true) }; if n != 0 || t.ready == 2 { t.wish = "" } }
+    t.laid_at = std.sys.Clock.now()
+    t.laid_cost = t.laid_at.saturating_sub(start)
+    if in_script { t.laid_in_turn += t.laid_cost }
+}
+
+// ---- pictures ----
+
+/// Picks the picture for an `<img>`: the first that it offers and that fits the window.
+pub fn Tab.meet_picture(mut t: Tab, n: u32) {
+    let url = if t.site.dom.is(n, "video") { t.site.dom.attr_text(n, "poster") } else { t.site.dom.attr_text(n, "src") }
+    let density: f32 = 1.0
+    let want = t.site.scale * 0.95
+    let set = t.site.dom.attr_text(n, "srcset")
+    let sizes = t.site.dom.attr_text(n, "sizes")
+    let parent = t.site.dom.parent(n)
+    if t.site.dom.is(parent, "picture") {
+        let c = t.site.dom.nodes[parent.to_u64()].first
+        while c != 0 && c != n {
+            if t.site.dom.is(c, "source") {
+                let kind = t.site.dom.attr_text(c, "type")
+                let media = t.site.dom.attr_text(c, "media")
+                if !kind.contains("avif") && !kind.contains("jxl") && (media.is_empty() || media_holds(media, t.site.width, t.site.height)) && t.site.dom.attr(c, "srcset") is .Some(s) { set = s.to_owned(); sizes = t.site.dom.attr_text(c, "sizes"); break }
+            }
+            c = t.site.dom.nodes[c.to_u64()].next
+        }
+    }
+    if !set.is_empty() {
+        let need = shown_width(sizes, t.site.width, t.site.height)
+        let best: f32 = -1.0
+        for one in split_outside(set.replace(", ", " , "), ',') {
+            let w = one.trim()
+            if w.is_empty() { continue }
+            let gap = w.find(" ") ?? w.len()
+            let (v, unit) = number_and_unit(w[gap..w.len()].trim())
+            let k = if unit == "w" { v / std.num.max(need, 1.0) } else if unit == "x" { v } else { 1.0 }
+            // The smallest that is large enough, or else the largest.
+            if best < 0.0 || (best < want && k > best) || (k >= want && k < best) { best = k; url = w[0..gap].clone(); density = k }
+        }
+    }
+    if url.is_empty() { return }
+    let .Some(whole) = join_url(t.base, url) else { return }
+    let i = t.site.asset(whole)
+    if t.site.pictures.lookup(n) == .Some(i) { return }
+    t.site.pictures.insert(n, i)
+    if density != 1.0 && density > 0.0 { t.site.densities.insert(n, density) }
+    if t.site.assets[i.to_u64() - 1].state == 2 { t.tell_node(n, "load") }
+}
+
+/// How wide `sizes` says that a picture will be.
+priv fn shown_width(sizes: str, width: f32, height: f32) -> f32 {
+    for one in split_outside(sizes, ',') {
+        let w = one.trim()
+        let at = std.bytes.rfind_byte(w, ' ') ?? 0
+        let query = w[0..at].trim()
+        if query.starts_with("(") && !media_holds(query, width, height) { continue }
+        let (v, unit) = number_and_unit(w[at..w.len()].trim())
+        if unit == "vw" { return v * width / 100.0 }
+        if unit == "px" { return v }
+        if unit == "em" || unit == "rem" { return v * 16.0 }
+    }
+    width
+}
+
+/// Sends for the pictures that are in view or nearly so.
+pub fn Tab.want_pictures(mut t: Tab) needs { std.sys.Clock } {
+    let (low, high) = (t.site.scroll - 300.0, t.site.scroll + t.site.height + 700.0)
+    let wanted: Vec<u32> = []
+    for i in 1..t.site.boxes.len() {
+        let k = t.site.boxes[i]
+        if k.ay > high || k.ay + k.h < low || k.inside == .Text { continue }
+        let st = t.site.style_of(i.to_u32())
+        for paint in [st.paint, st.mask] {
+            if paint == 0 { continue }
+            let url = t.site.styles.paints[paint.to_u64() - 1].url.clone()
+            if !url.is_empty() {
+                let id = if t.site.asset_ids.lookup(url) is .Some(i) { i } else {
+                    // One in a style attribute counts from the page.
+                    let id = t.site.asset(join_url(t.base, url) ?? url)
+                    t.site.asset_ids.insert(url, id)
+                    id
+                }
+                if t.site.assets[id.to_u64() - 1].state == 0 { wanted.push(id) }
+            }
+        }
+        if k.inside == .Replaced { if t.site.pictures.lookup(k.node) is .Some(i) { if t.site.assets[i.to_u64() - 1].state == 0 { wanted.push(i) } } }
+    }
+    for i in wanted {
+        let at = i.to_u64() - 1
+        if t.site.assets[at].state != 0 { continue }
+        t.site.assets[at].state = 1
+        let url = t.site.assets[at].url.clone()
+        if data_of(url) is .Some((_, bytes)) { let ok = t.site.take_picture(i, bytes); t.picture_done(i, ok) } else if !t.fetch(Load { want: .Picture { at: i }, url }) { t.site.assets[at].state = 3; t.picture_done(i, false) }
+    }
+}
+
+// ---- scripts ----
+
+pub fn Tab.meet_script(mut t: Tab, n: u32) needs { std.sys.Clock } {
+    if !t.js { return }
+    let kind = t.site.dom.attr_text(n, "type").trim().ascii_lower_str()
+    let text = t.site.dom.words(n)
+    if kind == "importmap" { t.read_import_map(text); return }
+    let module = kind == "module"
+    if !module && !kind.is_empty() && kind != "text/javascript" && kind != "application/javascript" && kind != "text/ecmascript" && kind != "application/x-javascript" { return }
+    if !module && t.site.dom.attr(n, "nomodule") is .Some(_) { return }
+    let late = t.ready > 0 || t.scripts.len() > 0 && t.began != t.now
+    let src = t.site.dom.attr_text(n, "src")
+    if src.is_empty() {
+        if text.trim().is_empty() { if t.site.dom.attr(n, "src") is .None { t.met.remove(n) }; return }
+        let s = Script { node: n, url: t.base.clone(), text: with_imports(text, t.base_number(t.base.clone())), module, mode: if module && !late { 1u8 } else if late { 2 } else { 0 }, state: 1 }
+        if module { s.deps = t.want_deps(text, t.base) }
+        t.scripts.push(s)
+        return
+    }
+    let at = t.scripts.len()
+    let mode: u8 = if late { 2 } else if t.site.dom.attr(n, "async") is .Some(_) { 3 } else if module || t.site.dom.attr(n, "defer") is .Some(_) { 1 } else { 0 }
+    let .Some(url) = join_url(t.base, src) else { t.tell_node(n, "error"); return }
+    if module {
+        t.want_module(url)
+        // It needs a name of its own, or it would only load itself.
+        t.scripts.push(Script { node: n, url: "$url#start", text: "import ${quoted(url)};", module, mode, state: 1, deps: [url], outside: true })
+        return
+    }
+    t.scripts.push(Script { node: n, url: url.clone(), mode, outside: true })
+    if data_of(url) is .Some((_, bytes)) { t.take_script(at, std.text.from_utf8_lossy(bytes)); return }
+    if !t.fetch(Load { want: .Script { at }, url }) { t.scripts[at].state = 2; t.tell_node(n, "error") }
+}
+
+pub fn Tab.take_script(mut t: Tab, at: u64, text: str) {
+    if at >= t.scripts.len() { return }
+    t.scripts[at].text = with_imports(text, t.base_number(t.scripts[at].url.clone()))
+    t.scripts[at].state = 1
+}
+
+pub fn Tab.read_import_map(mut t: Tab, text: str) {
+    try {
+        let c = std.json.Cursor.new(text)
+        let .Some(all) = c.get_field("imports")? else { return }
+        while all.next_field()? is .Some(f) { let to = f.value.as_str()?; if join_url(t.base, to) is .Some(u) { t.import_map.push((std.text.from_utf8_lossy(f.key_raw), u)) } }
+    } catch { std.json.Bad { .. } => {} }
+}
+
+/// What a module means by a name.
+pub fn Tab.module_url(t: Tab, base: str, name: str) -> Option<str> {
+    let best: u64 = 0
+    let out: Option<str> = .None
+    for (from, to) in t.import_map {
+        if from == name { return .Some(to.clone()) }
+        if from.ends_with("/") && name.starts_with(from) && from.len() > best { best = from.len(); out = .Some("$to${name[from.len()..name.len()]}") }
+    }
+    if out is .Some(_) { return out }
+    if name.starts_with("/") || name.starts_with(".") || scheme_end(name) > 0 { join_url(if is_web(base) { base } else { t.base }, name) } else { .None }
+}
+
+pub fn Tab.want_deps(mut t: Tab, text: str, base: str) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    for name in static_imports(text) { if t.module_url(base, name) is .Some(u) { t.want_module(u); out.push(u) } }
+    out
+}
+
+pub fn Tab.want_module(mut t: Tab, url: str) needs { std.sys.Clock } {
+    if t.modules.contains(url) { return }
+    t.modules.insert(url.clone(), Module {})
+    if data_of(url) is .Some((_, bytes)) { t.take_module(url, url, std.text.from_utf8_lossy(bytes)); return }
+    if !t.fetch(Load { want: .Module { url: url.clone() }, url: url.clone() }) { t.modules.insert(url.clone(), Module { state: 2 }) }
+}
+
+pub fn Tab.take_module(mut t: Tab, url: str, from: str, text: str) needs { std.sys.Clock } {
+    let deps = t.want_deps(text, from)
+    t.modules.insert(url.clone(), Module { state: 1, text: with_imports(text, t.base_number(from.clone())), deps })
+}
+
+/// Whether a module and all that it needs is here or can't be had.
+pub fn Tab.has_modules(t: Tab, first: Vec<str>) -> bool {
+    let open = first.clone()
+    let seen = Map.new<str, bool>()
+    while !open.is_empty() {
+        let url = open.pop() ?? ""
+        if seen.contains(url) { continue }
+        if t.modules.get_view(url) is .Some(m) {
+            if m.state == 0 { return false }
+            for d in m.deps { open.push(d.clone()) }
+        }
+        seen.insert(url, true)
+    }
+    true
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 128 }
+
+/// The modules that `import … from` and `export … from` name.
+pub fn static_imports(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Vec<str> = []
+    for word in ["import", "export"] {
+        let i: u64 = 0
+        while i < n {
+            let at = std.bytes.find(b, i, n, word)
+            if at >= n { break }
+            i = at + 6
+            if (at > 0 && (is_word(b[at - 1]) || b[at - 1] == '.')) || i >= n || is_word(b[i]) { continue }
+            let k = i
+            // Between the word and the address stand only names, brackets, commas and stars.
+            while k < n && k < i + 20000 && (is_word(b[k]) || b[k] <= ' ' || b[k] == '{' || b[k] == '}' || b[k] == ',' || b[k] == '*') { k += 1 }
+            if k >= n || (b[k] != '"' && b[k] != '\'') { continue }
+            let head = text[i..k].trim()
+            if !head.is_empty() && !head.ends_with("from") { continue }
+            if head.is_empty() && word == "export" { continue }
+            let end = std.bytes.find_byte(b, k + 1, n, b[k])
+            if end < n && end - k < 2000 { let name = text[k + 1..end].clone(); if !out.contains(name) { out.push(name) } }
+            i = end
+        }
+    }
+    out
+}
+
+/// Has `import(…)` go through the page's own function, which first fetches all that is needed.
+/// Scripts name the address that they came from by this number, since they may do so within a text.
+pub fn Tab.base_number(mut t: Tab, base: str) -> u64 {
+    for i in 0..t.bases.len() { if t.bases[i] == base { return i } }
+    t.bases.push(base.clone())
+    t.bases.len() - 1
+}
+
+pub fn with_imports(text: str, of: u64) -> str {
+    if !text.contains("import(") { return text.clone() }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len() + 200)
+    let i: u64 = 0
+    while i < b.len() {
+        let at = std.bytes.find(b, i, b.len(), "import(")
+        if at >= b.len() { break }
+        out.push_bytes(b[i..at])
+        i = at + 7
+        // `import(x) { … }` makes a method of that name.
+        let after = if at + 6 < b.len() { skip_one(b, at + 6) } else { i }
+        while after < b.len() && b[after] <= ' ' { after += 1 }
+        if (at > 0 && (is_word(b[at - 1]) || b[at - 1] == '.')) || (after < b.len() && b[after] == '{') { out.push_str("import(") } else { out.push_str("__imp($of,") }
+    }
+    out.push_bytes(b[i..b.len()])
+    out.into_str_lossy()
+}
+
+// ---- what is next ----
+
+priv fn call(what: i32, a: i64, s: str) -> Step { Step.Call { what, a, b: 0, s: s.clone(), then: .Nothing } }
+
+/// What is to be done now, in the order that pages expect.
+pub fn Tab.next(mut t: Tab) -> Step needs { std.sys.Clock } {
+    if !t.arrived.is_empty() {
+        if t.js { t.js = false; return .Close }
+        let a = t.arrived.remove(0) catch { _ => return .Rest }
+        if t.begin(move a) { return .Open }
+    }
+    if !t.todo.is_empty() { return t.todo.remove(0) catch { _ => return .Rest } }
+    t.scan()
+    let waits = t.now.saturating_sub(t.began) < 8_000_000_000
+    if t.js {
+        for i in 0..t.imports.len() {
+            let (id, url) = t.imports[i].clone()
+            if t.has_modules([url]) { let _ = t.imports.remove(i) ?? (0i64, ""); return call(9, id, "") }
+        }
+        let styled = true
+        if waits { for c in t.css.values_view() { if c.state == 0 { styled = false } } }
+        let (ordered, deferred) = (true, true)
+        for i in 0..t.scripts.len() {
+            let s = t.scripts[i]
+            if s.state == 2 { continue }
+            let here = s.state == 1 && (!s.module || t.has_modules(s.deps))
+            let turn = match s.mode { 0 => ordered && styled, 1 => ordered && deferred && styled, 3 => ordered, _ => true }
+            if here && turn && !(s.mode == 1 && t.waits_for_plain(i)) {
+                t.scripts[i].state = 2
+                let text = std.mem.take(mut t.scripts[i].text)
+                return .Run { text, name: t.scripts[i].url.clone(), module: t.scripts[i].module, node: t.scripts[i].node, at: i }
+            }
+            if s.mode == 0 { ordered = false } else if s.mode == 1 { deferred = false }
+        }
+        if t.ready == 0 && ((ordered && deferred) || !waits) { t.ready = 1; return call(5, 1, "") }
+        if t.ready == 1 && (!waits || !t.waits_for_files()) { t.ready = 2; t.ready_at = t.now; return call(5, 2, "") }
+    } else if t.ready < 2 && (!waits || !t.waits_for_files()) { t.ready = 2 }
+    .Rest
+}
+
+pub fn Tab.waits_for_plain(t: Tab, before: u64) -> bool { for i in 0..t.scripts.len() { if t.scripts[i].mode == 0 && t.scripts[i].state != 2 { return true } }; false }
+pub fn Tab.waits_for_files(t: Tab) -> bool {
+    for l in t.loads.values_view() { match l.want { .Call { .. } | .Page => {}, _ => return true } }
+    for s in t.scripts { if s.state != 2 { return true } }
+    false
+}
+
+/// Goes on after a script has run.
+pub fn Tab.ran(mut t: Tab, at: u64, bad: bool) {
+    if at < t.scripts.len() { if t.scripts[at].outside { t.tell_node(t.scripts[at].node, "load") } }
+}
+
+/// Goes on after the page was told of something; `stopped` if it wants nothing further to happen.
+pub fn Tab.told(mut t: Tab, move then: Then, stopped: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if stopped { if then is .Undo | .Act { .. } { t.undo_click() }; return }
+    match then {
+        .Nothing | .Undo => {},
+        .Focus { node } => t.focus_at(node),
+        .Act { node } => t.act(node),
+        .Submit { form, button } => t.send_form(form, button),
+        .Insert { text } => t.insert_text(text),
+        .Leave => { let _ = t.go_back() },
+        .Down { node, x, y } => t.pressed_on(node, x, y),
+        .Key { key } => t.press(key),
+        .Set { node, text } => {
+            // The page hears of it before anything that waits, such as Enter.
+            let rest = std.mem.replace(mut t.todo, [])
+            t.set_value(node, text)
+            while !rest.is_empty() { let s = rest.remove(0) catch { _ => break }; t.todo.push(move s) }
+        },
+    }
+}
+
+/// Whether the page has come to rest.
+pub fn Tab.is_still(t: Tab) -> bool {
+    if !t.todo.is_empty() || !t.arrived.is_empty() || t.ready < 2 { return false }
+    let quiet = t.now.saturating_sub(t.changed) / 1_000_000
+    // Some pages never rest, because something on them moves or they keep asking for more.
+    if t.js && t.now.saturating_sub(std.num.max(t.ready_at, t.acted)) > 2_000_000_000 && !t.is_bare() { return true }
+    for l in t.loads.values_view() { if !(l.want is .Call { .. }) || t.now.saturating_sub(l.since) < 4_000_000_000 { return false } }
+    quiet > (if !t.js { 0u64 } else if t.is_bare() { 1500 } else { 250 })
+}
+
+/// Whether next to nothing shows, so that scripts are probably still fetching it.
+pub fn Tab.is_bare(t: Tab) -> bool {
+    let body = t.site.dom.find(ROOT, "body")
+    if body == 0 || !is_web(t.url) { return false }
+    let n = t.site.dom.after(body, body)
+    let sum: u64 = 0
+    while n != 0 {
+        if t.site.dom.is(n, "script") || t.site.dom.is(n, "style") || t.site.dom.is(n, "noscript") { n = t.site.dom.after_all(n, body); continue }
+        if t.site.dom.nodes[n.to_u64()].kind == TEXT { sum += t.site.dom.nodes[n.to_u64()].text.trim().len(); if sum >= 30 { return false } }
+        n = t.site.dom.after(n, body)
+    }
+    true
+}

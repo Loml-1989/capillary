@@ -1,0 +1,171 @@
+/// Addresses as pages write them: joined, taken apart and cleaned the way browsers do it.
+namespace capillary
+
+/// The parts of an address. `query` and `hash` keep their `?` and `#`.
+pub struct Parts { pub scheme: str = "", pub user: str = "", pub password: str = "", pub host: str = "", pub port: str = "", pub path: str = "", pub query: str = "", pub hash: str = "" }
+
+/// Where the scheme ends, at its colon, or 0 if there is none.
+priv fn scheme_end(b: [u8]) -> u64 {
+    for i in 0..b.len() {
+        let c = b[i]
+        let letter = (c | 32) >= 'a' && (c | 32) <= 'z'
+        if c == ':' { return i }
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) { return 0 }
+    }
+    0
+}
+
+pub fn is_web(url: str) -> bool { url.starts_with("http://") || url.starts_with("https://") }
+
+/// Percent-encodes what may not stand in an address as it is.
+priv fn encoded(s: str, query: bool) -> str {
+    let b: [u8] = s
+    let digits: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    for c in b {
+        let bad = c <= ' ' || c >= 0x7F || c == '"' || c == '<' || c == '>' || (!query && (c == '`' || c == '{' || c == '}'))
+        if bad { out.push_byte('%'); out.push_byte(digits[(c >> 4).to_u64()]); out.push_byte(digits[(c & 15).to_u64()]) } else { out.push_byte(c) }
+    }
+    out.into_str_lossy()
+}
+
+/// Resolves `.` and `..`.
+priv fn walked(path: str) -> str {
+    if !path.contains("/.") { return path.clone() }
+    let out: Vec<str> = []
+    let all = split_plain(path, "/")
+    for i in 1..all.len() {
+        let last = i + 1 == all.len()
+        let s = all[i].replace("%2e", ".").replace("%2E", ".")
+        if s == ".." { let _ = out.pop() ?? ""; if last { out.push("") } } else if s == "." { if last { out.push("") } } else { out.push(all[i].clone()) }
+    }
+    let whole = ""
+    for s in out { whole.push("/"); whole.push(s) }
+    if whole.is_empty() { "/" } else { whole }
+}
+
+pub fn split_plain(t: str, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split_views(t, at.clone()) { out.push(l.to_owned()) }
+    out
+}
+
+/// Takes a web address apart, or answers nothing if it isn't one.
+pub fn parts_of(url: str) -> Option<Parts> {
+    let at = scheme_end(url)
+    if at == 0 { return .None }
+    let scheme = url[0..at].clone().ascii_lower_str()
+    if scheme != "http" && scheme != "https" { return .None }
+    let b: [u8] = url
+    let i = at + 1
+    while i < b.len() && (b[i] == '/' || b[i] == '\\') { i += 1 }
+    let end = i
+    while end < b.len() && b[end] != '/' && b[end] != '\\' && b[end] != '?' && b[end] != '#' { end += 1 }
+    let p = Parts { scheme }
+    let place = url[i..end].clone()
+    if std.bytes.rfind_byte(place, '@') is .Some(k) {
+        let who = place[0..k].clone()
+        let c = who.find(":") ?? who.len()
+        p.user = who[0..c].clone()
+        if c < who.len() { p.password = who[c + 1..who.len()].clone() }
+        place = place[k + 1..place.len()].clone()
+    }
+    let pb: [u8] = place
+    let colon = pb.len()
+    for k in 0..pb.len() { if pb[k] == ':' { colon = k } else if pb[k] == ']' { colon = pb.len() } }
+    p.host = place[0..colon].clone().ascii_lower_str()
+    if colon < place.len() { p.port = place[colon + 1..place.len()].clone() }
+    if (p.scheme == "http" && p.port == "80") || (p.scheme == "https" && p.port == "443") { p.port = "" }
+    if p.host.is_empty() || (!p.port.is_empty() && (std.num.parse_u64(p.port) catch { _ => 99999 }) > 65535) { return .None }
+    let hb: [u8] = p.host
+    for c in hb { if c <= ' ' || c >= 0x7F || c == '<' || c == '>' || c == '"' || c == '%' || c == '^' || c == '|' || c == '`' { return .None } }
+    let hash = std.bytes.find_byte(b, end, b.len(), '#')
+    let query = std.bytes.find_byte(b, end, hash, '?')
+    p.path = walked(encoded(url[end..query].clone().replace("\\", "/"), false))
+    if !p.path.starts_with("/") { p.path = "/${p.path}" }
+    if hash > query + 1 { p.query = encoded(url[query..hash].clone(), true) }
+    if hash + 1 < b.len() { p.hash = encoded(url[hash..b.len()].clone(), true) }
+    .Some(p)
+}
+
+pub fn Parts.origin(p: Parts) -> str { "${p.scheme}://${p.host}${if p.port.is_empty() { "" } else { ":" }}${p.port}" }
+
+pub fn Parts.text(p: Parts) -> str {
+    let who = if p.user.is_empty() && p.password.is_empty() { "" } else if p.password.is_empty() { "${p.user}@" } else { "${p.user}:${p.password}@" }
+    "${p.scheme}://$who${p.host}${if p.port.is_empty() { "" } else { ":" }}${p.port}${p.path}${p.query}${p.hash}"
+}
+
+/// The address that `href` means on a page at `base`.
+pub fn join_url(base: str, href: str) -> Option<str> {
+    let t = href.replace("\t", "").replace("\n", "").replace("\r", "").trim()
+    let at = scheme_end(t)
+    if at > 0 {
+        let scheme = t[0..at].clone().ascii_lower_str()
+        if scheme != "http" && scheme != "https" { return .Some(t) }
+        if at + 1 < t.len() && (t.byte(at + 1) == '/' || !base.starts_with("$scheme:")) {
+            return if parts_of(t) is .Some(p) { .Some(p.text()) } else { .None }
+        }
+        t = t[at + 1..t.len()].clone()
+    }
+    let .Some(p) = parts_of(base) else {
+        // Some scripts take a scheme of their own as the base, only to have a path put in order.
+        let k = scheme_end(base)
+        if k == 0 || k + 1 >= base.len() || base.byte(k + 1) != '/' || base[k..base.len()].starts_with("://") { return .None }
+        let .Some(u) = join_url("http://x${base[k + 1..base.len()]}", t) else { return .None }
+        return .Some(if u.starts_with("http://x/") { "${base[0..k]}:${u[8..u.len()]}" } else { u })
+    }
+    t = if t.starts_with("\\") { t.replace("\\", "/") } else { t }
+    let made = if t.is_empty() { p.hash = ""; p.text() } else if t.starts_with("#") { p.hash = ""; "${p.text()}$t" } else if t.starts_with("?") { "${p.origin()}${p.path}$t" } else if t.starts_with("//") {
+        "${p.scheme}:$t"
+    } else if t.starts_with("/") { "${p.origin()}$t" } else {
+        let cut = (std.bytes.rfind_byte(p.path, '/') ?? 0) + 1
+        "${p.origin()}${p.path[0..cut]}$t"
+    }
+    if parts_of(made) is .Some(q) { .Some(q.text()) } else { .None }
+}
+
+/// The address without what stands behind `#`.
+pub fn without_hash(url: str) -> str { url[0..url.find("#") ?? url.len()].clone() }
+
+pub fn origin_of(url: str) -> str { if parts_of(url) is .Some(p) { p.origin() } else { "null" } }
+
+/// Whether two hosts belong together, going by the end of their names.
+pub fn same_site(a: str, b: str) -> bool {
+    if a == b { return true }
+    let own = site_name(a)
+    own == site_name(b) && own.contains(".")
+}
+
+priv fn site_name(host: str) -> str {
+    let all = split_plain(host, ".")
+    let n = all.len()
+    if n < 3 || (std.num.parse_u64(all[n - 1]) catch { _ => 999 }) != 999 { return host.clone() }
+    // Such as `co.uk`, below which everybody has a name of their own.
+    let keep: u64 = if all[n - 1].len() == 2 && all[n - 2].len() <= 3 { 3 } else { 2 }
+    if keep == 2 && (host.ends_with(".github.io") || host.ends_with(".pages.dev") || host.ends_with(".vercel.app") || host.ends_with(".netlify.app") || host.ends_with(".web.app") || host.ends_with(".blogspot.com") || host.ends_with(".herokuapp.com") || host.ends_with(".workers.dev")) { return host.clone() }
+    let out = ""
+    for i in n - keep..n { if !out.is_empty() { out.push(".") }; out.push(all[i]) }
+    out
+}
+
+/// What a `data:` address holds, and its type.
+pub fn data_of(url: str) -> Option<(str, Vec<u8>)> {
+    if !url.starts_with("data:") { return .None }
+    let comma = url.find(",") catch { _ => return .None }
+    let head = url[5..comma].clone().ascii_lower_str()
+    let plain = ""
+    std.enc.push_percent_decode_lossy(mut plain, url[comma + 1..url.len()])
+    let kind = head[0..head.find(";") ?? head.len()].clone()
+    if !head.contains(";base64") { let b: [u8] = plain; return .Some((kind, b.to_vec())) }
+    let packed = plain.replace(" ", "").replace("\n", "").replace("\r", "").replace("=", "").replace("-", "+").replace("_", "/")
+    while packed.len() % 4 != 0 { packed.push("=") }
+    let bytes = std.enc.base64_decode_vec(packed, .Standard) catch { _ => return .None }
+    .Some((kind, bytes))
+}
+
+/// A text as a script writes it.
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}

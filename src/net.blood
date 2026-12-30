@@ -1,0 +1,69 @@
+/// Fetches files for a tab, several at once, each on a thread that otherwise sleeps.
+namespace capillary
+
+/// The most of one file to fetch, and what it may grow to when unpacked.
+priv const MAX_FILE: u64 = 12_000_000
+priv const MAX_UNPACKED: u64 = 24_000_000
+
+pub struct Ask { pub id: u64, pub ask: http.ClientRequest }
+
+/// What came back. With `status` 0 nothing did, and `why` tells the reason.
+pub struct Got {
+    pub id: u64,
+    pub status: u16 = 0,
+    pub why: str = "",
+    pub kind: str = "",
+    pub place: str = "",
+    pub cookies: Vec<str> = [],
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Serves requests until the channel is closed.
+pub fn fetch_for(asks: std.sync.Channel<Ask>, got: std.sync.Channel<Got>, waker: std.sys.Waker) needs { http.Client } {
+    while true {
+        let Ask { id, ask } = asks.recv() catch { _ => return }
+        let answer = fetch_one(id, ask)
+        let _ = got.send(move answer)
+        waker.wake()
+    }
+}
+
+priv fn fetch_one(id: u64, ask: http.ClientRequest) -> Got needs { http.Client } {
+    let r = http.Client.execute(ask) catch { e => return Got { id, why: why_not(e) } }
+    let out = Got { id, status: r.status, place: r.header("Location") ?? "", kind: std.text.ascii_lower_str(r.header("Content-Type") ?? "") }
+    for h in r.headers.entries() {
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(h.name))
+        let value = std.text.from_utf8_lossy(h.value)
+        if name == "set-cookie" { out.cookies.push(value) } else { out.headers.push((name, value)) }
+    }
+    let packing = r.header("Content-Encoding") ?? ""
+    let http.ClientResponse { body, .. } = move r
+    if packing.is_empty() { out.body = move body } else {
+        out.body = http.decode_content(packing, body, MAX_UNPACKED) catch { _ => return Got { id, why: "the file could not be unpacked, or is too large" } }
+    }
+    out
+}
+
+pub fn request_for(url: str, method: str, headers: Vec<(str, str)>, body: str, cookies: str, limit_ms: u64) -> Option<http.ClientRequest> {
+    let verb: http.Method = match method { "POST" => .Post, "PUT" => .Put, "DELETE" => .Delete, "PATCH" => .Patch, "HEAD" => .Head, "OPTIONS" => .Options, "GET" => .Get, _ => return .None }
+    try {
+        let ask = http.ClientRequest.new(verb, clean_link(without_hash(url)))
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+            .with_max_response_bytes(MAX_FILE)
+            .with_header("User-Agent", ENGINE_AGENT)?
+            .with_header("Accept-Language", "en-US,en;q=0.5")?
+            .with_header("Accept-Encoding", "gzip, zstd, deflate")?
+        if !cookies.is_empty() { ask = (move ask).with_header("Cookie", cookies)? }
+        if !body.is_empty() { ask = (move ask).with_text_body(body) }
+        for (name, value) in headers {
+            // Pages may not set these themselves.
+            match name.ascii_lower_str() { "host" | "content-length" | "connection" | "cookie" | "accept-encoding" | "user-agent" | "transfer-encoding" => continue, _ => {} }
+            ask = (move ask).with_header(name, value)?
+        }
+        .Some(ask)
+    } catch { _ => .None }
+}
+
+/// Doesn't claim to be a browser that it isn't.
+pub const ENGINE_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) Capillary/$VERSION"

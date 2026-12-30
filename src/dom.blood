@@ -1,0 +1,594 @@
+/// The page as a tree. Nodes live side by side in one list and point to each other by number, which
+/// takes about 80 bytes for each. Number 0 is no node, 1 is the document.
+namespace capillary
+
+pub const ELEMENT: u8 = 1
+pub const TEXT: u8 = 3
+pub const COMMENT: u8 = 8
+pub const DOCUMENT: u8 = 9
+pub const FRAGMENT: u8 = 11
+pub const ROOT: u32 = 1
+
+pub struct Attribute { pub name: str, pub value: str }
+
+pub struct Node {
+    pub kind: u8,
+    pub parent: u32 = 0,
+    pub first: u32 = 0,
+    pub last: u32 = 0,
+    pub prev: u32 = 0,
+    pub next: u32 = 0,
+    /// The name of an element in lower case, or the words of a text or comment.
+    pub text: str = "",
+    pub attrs: Vec<Attribute> = [],
+}
+
+pub struct Dom {
+    pub nodes: Vec<Node>,
+    /// Goes up with every change that could show.
+    pub version: u64 = 1,
+    /// What a template holds, which is no part of the page.
+    pub contents: Map<u32, u32> = Map.new<u32, u32>(),
+    /// The shadow of an element, which shows in place of what it holds.
+    pub shadows: Map<u32, u32> = Map.new<u32, u32>(),
+    /// The element that a shadow belongs to.
+    pub hosts: Map<u32, u32> = Map.new<u32, u32>(),
+    /// The sheets that count in a shadow, by their numbers.
+    pub scopes: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>(),
+    /// How the page hangs together once shadows are in place of what their elements hold, and that is
+    /// put into their slots. Only what differs from the tree is here, and only until the next change.
+    pub kids: Map<u32, u32> = Map.new<u32, u32>(),
+    pub siblings: Map<u32, u32> = Map.new<u32, u32>(),
+    pub overs: Map<u32, u32> = Map.new<u32, u32>(),
+    /// What has been typed into fields, and which boxes are ticked, where that differs from the HTML.
+    pub values: Map<u32, str> = Map.new<u32, str>(),
+    pub ticks: Map<u32, bool> = Map.new<u32, bool>(),
+    /// How far elements that scroll by themselves are scrolled.
+    pub scrolls: Map<u32, f32> = Map.new<u32, f32>(),
+    pub focus: u32 = 0,
+    /// In the field with this number the cursor stands `caret` bytes in, and the selection began at `anchor`.
+    pub caret_in: u32 = 0,
+    pub caret: u64 = 0,
+    pub anchor: u64 = 0,
+    /// Whether the page is of the old kind, without a `<!doctype>`.
+    pub quirks: bool = false,
+    pub hover: u32 = 0,
+}
+
+pub fn Dom.new() -> Dom {
+    Dom { nodes: [Node { kind: 0 }, Node { kind: DOCUMENT }] }
+}
+
+pub fn Dom.add(mut d: Dom, kind: u8, text: str) -> u32 {
+    d.nodes.push(Node { kind, text: text.clone() })
+    (d.nodes.len() - 1).to_u32()
+}
+
+pub fn Dom.has(d: Dom, n: u32) -> bool { n > 0 && n.to_u64() < d.nodes.len() }
+pub fn Dom.is_element(d: Dom, n: u32) -> bool { d.nodes[n.to_u64()].kind == ELEMENT }
+pub fn Dom.is(d: Dom, n: u32, name: str) -> bool { d.nodes[n.to_u64()].kind == ELEMENT && d.nodes[n.to_u64()].text == name }
+pub fn Dom.parent(d: Dom, n: u32) -> u32 { d.nodes[n.to_u64()].parent }
+
+pub fn Dom.attr(d: Dom, n: u32, name: str) -> Option<view str> {
+    for i in 0..d.nodes[n.to_u64()].attrs.len() {
+        if d.nodes[n.to_u64()].attrs[i].name == name { return .Some(d.nodes[n.to_u64()].attrs[i].value) }
+    }
+    .None
+}
+
+pub fn Dom.attr_text(d: Dom, n: u32, name: str) -> str {
+    if d.attr(n, name) is .Some(v) { v.to_owned() } else { "" }
+}
+
+pub fn Dom.set_attr(mut d: Dom, n: u32, name: str, value: str) {
+    d.version += 1
+    let at = n.to_u64()
+    for i in 0..d.nodes[at].attrs.len() {
+        if d.nodes[at].attrs[i].name == name {
+            d.nodes[at].attrs[i].value = value.clone()
+            return
+        }
+    }
+    d.nodes[at].attrs.push(Attribute { name: name.clone(), value: value.clone() })
+}
+
+pub fn Dom.remove_attr(mut d: Dom, n: u32, name: str) {
+    d.version += 1
+    d.nodes[n.to_u64()].attrs.retain({ a => a.name != name })
+}
+
+/// Takes `n` out of its parent.
+pub fn Dom.detach(mut d: Dom, n: u32) {
+    let (parent, prev, next) = (d.nodes[n.to_u64()].parent, d.nodes[n.to_u64()].prev, d.nodes[n.to_u64()].next)
+    if parent == 0 { return }
+    d.version += 1
+    if prev != 0 { d.nodes[prev.to_u64()].next = next } else { d.nodes[parent.to_u64()].first = next }
+    if next != 0 { d.nodes[next.to_u64()].prev = prev } else { d.nodes[parent.to_u64()].last = prev }
+    d.nodes[n.to_u64()].parent = 0
+    d.nodes[n.to_u64()].prev = 0
+    d.nodes[n.to_u64()].next = 0
+}
+
+/// Whether `n` is `above` or lies in it.
+pub fn Dom.is_in(d: Dom, n: u32, above: u32) -> bool {
+    let i = n
+    while i != 0 {
+        if i == above { return true }
+        i = d.nodes[i.to_u64()].parent
+    }
+    false
+}
+
+/// What `n` hangs from: its parent, or for the top of a shadow the element that has it.
+pub fn Dom.up(d: Dom, n: u32) -> u32 {
+    let p = d.nodes[n.to_u64()].parent
+    if p == 0 || d.hosts.is_empty() || d.nodes[p.to_u64()].kind != FRAGMENT { return p }
+    d.hosts.lookup(p) ?? p
+}
+
+/// Like `is_in`, but also through shadows.
+pub fn Dom.is_under(d: Dom, n: u32, above: u32) -> bool {
+    let i = if d.hosts.is_empty() { n } else { d.hosts.lookup(n) ?? n }
+    while i != 0 { if i == above { return true }; i = d.up(i) }
+    false
+}
+
+pub fn Dom.set_shadow(mut d: Dom, host: u32, shadow: u32) {
+    d.shadows.insert(host, shadow)
+    d.hosts.insert(shadow, host)
+    d.version += 1
+}
+
+/// The first node in `n`, the one behind it, and the one around it, as they show.
+pub fn Dom.kid(d: Dom, n: u32) -> u32 { if d.kids.is_empty() { d.nodes[n.to_u64()].first } else { d.kids.lookup(n) ?? d.nodes[n.to_u64()].first } }
+pub fn Dom.sibling(d: Dom, n: u32) -> u32 { if d.siblings.is_empty() { d.nodes[n.to_u64()].next } else { d.siblings.lookup(n) ?? d.nodes[n.to_u64()].next } }
+pub fn Dom.over(d: Dom, n: u32) -> u32 { if d.overs.is_empty() { d.nodes[n.to_u64()].parent } else { d.overs.lookup(n) ?? d.nodes[n.to_u64()].parent } }
+
+/// Works out `kids`, `siblings` and `overs`.
+pub fn Dom.flatten(mut d: Dom) {
+    d.kids = Map.new<u32, u32>()
+    d.siblings = Map.new<u32, u32>()
+    d.overs = Map.new<u32, u32>()
+    if d.shadows.is_empty() { return }
+    for (host, shadow) in d.shadows.entries() {
+        d.kids.insert(host, d.nodes[shadow.to_u64()].first)
+        let c = d.nodes[shadow.to_u64()].first
+        while c != 0 { d.overs.insert(c, host); c = d.nodes[c.to_u64()].next }
+        if d.nodes[host.to_u64()].first == 0 { continue }
+        // The slots by name, each with what came last into it.
+        let slots: Vec<(str, u32, u32)> = []
+        let n = d.after(shadow, shadow)
+        while n != 0 {
+            if d.is(n, "slot") {
+                let name = d.attr_text(n, "name")
+                let known = false
+                for s in slots { if s.0 == name { known = true; break } }
+                if !known { slots.push((name, n, 0u32)) }
+            }
+            n = d.after(n, shadow)
+        }
+        if slots.is_empty() { continue }
+        c = d.nodes[host.to_u64()].first
+        while c != 0 {
+            let kind = d.nodes[c.to_u64()].kind
+            if kind == ELEMENT || (kind == TEXT && std.bytes.trim_ascii(d.nodes[c.to_u64()].text).len() > 0) {
+                let name = if kind == ELEMENT { d.attr_text(c, "slot") } else { "" }
+                for i in 0..slots.len() {
+                    if slots[i].0 != name { continue }
+                    let (slot, last) = (slots[i].1, slots[i].2)
+                    if last == 0 { d.kids.insert(slot, c) } else { d.siblings.insert(last, c) }
+                    d.siblings.insert(c, 0)
+                    d.overs.insert(c, slot)
+                    slots[i].2 = c
+                    break
+                }
+            }
+            c = d.nodes[c.to_u64()].next
+        }
+    }
+}
+
+/// The node after `n` as the page shows, or 0; with `whole` past everything in it.
+pub fn Dom.after_shown(d: Dom, n: u32, whole: bool) -> u32 {
+    if !whole { let k = d.kid(n); if k != 0 { return k } }
+    let i = n
+    while i != 0 && i != ROOT {
+        let s = d.sibling(i)
+        if s != 0 { return s }
+        i = d.over(i)
+    }
+    0
+}
+
+/// Like `after` for the whole page, but also through shadows, each before what its element holds.
+pub fn Dom.after_deep(d: Dom, n: u32) -> u32 {
+    if d.hosts.is_empty() { return d.after(n, ROOT) }
+    if d.shadows.lookup(n) is .Some(s) { if d.nodes[s.to_u64()].first != 0 { return d.nodes[s.to_u64()].first } }
+    if d.nodes[n.to_u64()].first != 0 { return d.nodes[n.to_u64()].first }
+    let i = n
+    while i != 0 && i != ROOT {
+        if d.nodes[i.to_u64()].next != 0 { return d.nodes[i.to_u64()].next }
+        let p = d.nodes[i.to_u64()].parent
+        if p != 0 && d.nodes[p.to_u64()].kind == FRAGMENT {
+            let .Some(host) = d.hosts.lookup(p) else { return 0 }
+            if d.nodes[host.to_u64()].first != 0 { return d.nodes[host.to_u64()].first }
+            p = host
+        }
+        i = p
+    }
+    0
+}
+
+/// Puts `n` into `parent` in front of `before`, or at the end if that is 0. Of a fragment, what it
+/// holds is put there. Returns false if that would make a circle.
+pub fn Dom.insert(mut d: Dom, parent: u32, n: u32, before: u32) -> bool {
+    if d.is_in(parent, n) || (before != 0 && d.nodes[before.to_u64()].parent != parent) { return false }
+    if d.nodes[n.to_u64()].kind == FRAGMENT {
+        while d.nodes[n.to_u64()].first != 0 {
+            let child = d.nodes[n.to_u64()].first
+            if !d.insert(parent, child, before) { return false }
+        }
+        return true
+    }
+    if n == before { return true }
+    d.detach(n)
+    d.version += 1
+    let prev = if before != 0 { d.nodes[before.to_u64()].prev } else { d.nodes[parent.to_u64()].last }
+    d.nodes[n.to_u64()].parent = parent
+    d.nodes[n.to_u64()].prev = prev
+    d.nodes[n.to_u64()].next = before
+    if prev != 0 { d.nodes[prev.to_u64()].next = n } else { d.nodes[parent.to_u64()].first = n }
+    if before != 0 { d.nodes[before.to_u64()].prev = n } else { d.nodes[parent.to_u64()].last = n }
+    true
+}
+
+pub fn Dom.append(mut d: Dom, parent: u32, n: u32) { let _ = d.insert(parent, n, 0) }
+
+pub fn Dom.clear(mut d: Dom, n: u32) {
+    while d.nodes[n.to_u64()].first != 0 { d.detach(d.nodes[n.to_u64()].first) }
+}
+
+/// The node after `n` in reading order that lies in `top`, or 0.
+pub fn Dom.after(d: Dom, n: u32, top: u32) -> u32 {
+    if d.nodes[n.to_u64()].first != 0 { return d.nodes[n.to_u64()].first }
+    d.after_all(n, top)
+}
+
+/// Like `after`, but past everything in `n`.
+pub fn Dom.after_all(d: Dom, n: u32, top: u32) -> u32 {
+    let i = n
+    while i != 0 && i != top {
+        if d.nodes[i.to_u64()].next != 0 { return d.nodes[i.to_u64()].next }
+        i = d.nodes[i.to_u64()].parent
+    }
+    0
+}
+
+/// The first element called `name` in `top`, or 0.
+pub fn Dom.find(d: Dom, top: u32, name: str) -> u32 {
+    let n = d.after(top, top)
+    while n != 0 {
+        if d.is(n, name) { return n }
+        n = d.after(n, top)
+    }
+    0
+}
+
+pub fn Dom.words(d: Dom, top: u32) -> str {
+    if d.nodes[top.to_u64()].kind == TEXT || d.nodes[top.to_u64()].kind == COMMENT { return d.nodes[top.to_u64()].text.clone() }
+    let out = ""
+    let n = d.after(top, top)
+    while n != 0 {
+        if d.nodes[n.to_u64()].kind == TEXT { out.push(d.nodes[n.to_u64()].text) }
+        n = d.after(n, top)
+    }
+    out
+}
+
+/// Replaces what `n` holds by `text`. A single text in it is used again, so that a clock on a page
+/// doesn't fill the memory.
+pub fn Dom.set_words(mut d: Dom, n: u32, text: str) {
+    d.version += 1
+    let first = d.nodes[n.to_u64()].first
+    if first != 0 && d.nodes[first.to_u64()].next == 0 && d.nodes[first.to_u64()].kind == TEXT && !text.is_empty() {
+        d.nodes[first.to_u64()].text = text.clone()
+        return
+    }
+    d.clear(n)
+    if !text.is_empty() {
+        let t = d.add(TEXT, text)
+        d.append(n, t)
+    }
+}
+
+/// A copy of `n`, with all it holds if `deep`.
+pub fn Dom.duplicate(mut d: Dom, n: u32, deep: bool) -> u32 {
+    let to = d.add(d.nodes[n.to_u64()].kind, d.nodes[n.to_u64()].text.clone())
+    d.nodes[to.to_u64()].attrs = d.nodes[n.to_u64()].attrs.clone()
+    if deep {
+        let child = d.nodes[n.to_u64()].first
+        while child != 0 {
+            let c = d.duplicate(child, true)
+            d.append(to, c)
+            child = d.nodes[child.to_u64()].next
+        }
+        if d.contents.lookup(n) is .Some(content) {
+            let c = d.duplicate(content, true)
+            d.contents.insert(to, c)
+        }
+    }
+    to
+}
+
+// ---- reading HTML ----
+
+priv fn is_raw(name: str) -> bool {
+    match name { "script" | "style" | "textarea" | "title" | "noscript" | "iframe" | "xmp" | "noembed" | "noframes" => true, _ => false }
+}
+
+priv fn ends_paragraph(name: str) -> bool {
+    match name {
+        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
+            | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hr" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section"
+            | "table" | "ul" => true,
+        _ => false,
+    }
+}
+
+priv fn belongs_in_head(name: str) -> bool {
+    match name { "title" | "meta" | "link" | "base" | "script" | "style" | "template" | "noscript" => true, _ => false }
+}
+
+/// The tag's name as written, of any length.
+priv fn full_name(h: [u8], at: u64) -> str {
+    let i = at
+    while i < h.len() && h[i] > ' ' && h[i] != '>' && h[i] != '/' { i += 1 }
+    text_of(h[at..i])
+}
+
+/// The attributes of a tag. In SVG, upper case matters.
+priv fn read_attrs(tag: [u8], keep_case: bool) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    let n = tag.len()
+    let i: u64 = 0
+    while i < n && tag[i] > ' ' && tag[i] != '/' { i += 1 }
+    while i < n {
+        while i < n && (tag[i] <= ' ' || tag[i] == '/') { i += 1 }
+        let start = i
+        while i < n && tag[i] > ' ' && (tag[i] != '=' || i == start) && tag[i] != '/' { i += 1 }
+        let end = i
+        while i < n && tag[i] <= ' ' { i += 1 }
+        let from = i
+        let to = i
+        if i < n && tag[i] == '=' {
+            i += 1
+            while i < n && tag[i] <= ' ' { i += 1 }
+            if i < n && (tag[i] == '"' || tag[i] == '\'') {
+                from = i + 1
+                to = std.bytes.find_byte(tag, from, n, tag[i])
+                i = std.num.min(to + 1, n)
+            } else {
+                from = i
+                while i < n && tag[i] > ' ' { i += 1 }
+                to = i
+            }
+        }
+        if end == start { continue }
+        let name = text_of(tag[start..end])
+        if !keep_case { name = name.ascii_lower_str() }
+        let twice = false
+        for a in out { if a.name == name { twice = true } }
+        if !twice { out.push(Attribute { name, value: html.decode_entities_in(text_of(tag[from..to]), .Attribute) }) }
+    }
+    out
+}
+
+priv struct Builder {
+    /// The open elements, the innermost last.
+    open: Vec<u32>,
+    in_svg: u64 = 0,
+    whole: bool,
+    head: u32 = 0,
+    body: u32 = 0,
+}
+
+priv fn Builder.top(b: Builder) -> u32 { b.open[b.open.len() - 1] }
+
+/// Closes the nearest open element with one of `names`, unless one of `walls` is in between.
+priv fn Builder.close(mut b: Builder, d: Dom, names: [str], walls: [str]) -> bool {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let name = d.nodes[b.open[i].to_u64()].text
+        for w in names { if w == name { b.open.truncate(i); return true } }
+        for w in walls { if w == name { return false } }
+    }
+    false
+}
+
+priv fn Builder.make_room(mut b: Builder, d: Dom, name: str) {
+    if ends_paragraph(name) { let _ = b.close(d, ["p"], ["button", "table", "td", "th", "object", "template"]) }
+    match name {
+        "li" => { let _ = b.close(d, ["li"], ["ul", "ol", "menu", "table", "template"]) },
+        "dt" | "dd" => { let _ = b.close(d, ["dt", "dd"], ["dl", "table", "template"]) },
+        "tr" => { let _ = b.close(d, ["tr"], ["table", "template"]) },
+        "td" | "th" => { let _ = b.close(d, ["td", "th"], ["tr", "table", "template"]) },
+        "tbody" | "thead" | "tfoot" => { let _ = b.close(d, ["tbody", "thead", "tfoot"], ["table", "template"]) },
+        "option" | "optgroup" => {
+            let _ = b.close(d, ["option"], ["select", "datalist"])
+            if name == "optgroup" { let _ = b.close(d, ["optgroup"], ["select"]) }
+        },
+        "a" | "button" => { let _ = b.close(d, [name.clone()], ["table", "td", "template", "div", "li"]) },
+        _ => {},
+    }
+}
+
+/// Puts text or an element where the reader stands. The text of a whole page starts its body.
+priv fn Builder.place(mut b: Builder, mut d: Dom, n: u32, name: str) {
+    if b.whole && b.body == 0 && b.open.len() <= 2 {
+        if belongs_in_head(name) { d.append(b.head, n); return }
+        b.start_body(mut d)
+    }
+    let at = b.top()
+    if d.contents.lookup(at) is .Some(c) { at = c }
+    d.append(at, n)
+}
+
+priv fn Builder.start_body(mut b: Builder, mut d: Dom) {
+    if b.body != 0 { return }
+    b.body = d.add(ELEMENT, "body")
+    d.append(d.parent(b.head), b.body)
+    b.open.push(b.body)
+}
+
+/// Reads HTML into `into`. With `whole` it is a page, which always gets a head and a body.
+pub fn Dom.read_html(mut d: Dom, into: u32, source: str, whole: bool) {
+    let h: [u8] = source
+    let n = h.len()
+    let b = Builder { open: [into], whole }
+    let top = 0u32
+    if whole {
+        top = d.add(ELEMENT, "html")
+        d.append(into, top)
+        b.head = d.add(ELEMENT, "head")
+        d.append(top, b.head)
+        b.open.push(top)
+    }
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(h, i, n, '<')
+        // A lone `<` is text.
+        while lt + 1 < n && !is_name_byte(h[lt + 1]) && h[lt + 1] != '/' && h[lt + 1] != '!' && h[lt + 1] != '?' { lt = std.bytes.find_byte(h, lt + 1, n, '<') }
+        if lt > i {
+            let blank = std.bytes.trim_ascii(h[i..lt]).len() == 0
+            if !(blank && whole && b.body == 0) {
+                let t = d.add(TEXT, html.decode_entities(text_of(h[i..lt])))
+                b.place(mut d, t, "")
+            }
+        }
+        if lt + 1 >= n { break }
+        let c = h[lt + 1]
+        if c == '!' || c == '?' {
+            if std.bytes.starts_with(h[lt..n], "<!--") {
+                let end = if lt + 4 <= n { std.bytes.find(h, lt + 4, n, "-->") } else { n }
+                if b.body != 0 || !whole {
+                    let t = d.add(COMMENT, text_of(h[lt + 4..end]))
+                    b.place(mut d, t, "")
+                }
+                i = std.num.min(end + 3, n)
+            } else { i = std.num.min(std.bytes.find_byte(h, lt, n, '>') + 1, n) }
+            continue
+        }
+        if c == '/' {
+            let raw = full_name(h, lt + 2)
+            let name = raw.ascii_lower_str()
+            i = std.num.min(std.bytes.find_byte(h, lt, n, '>') + 1, n)
+            if name == "body" || name == "html" || name == "head" { continue }
+            if name == "svg" && b.in_svg > 0 { b.in_svg = 0 }
+            let _ = if name == "table" || name == "template" || name == "svg" || name == "td" || name == "th" || name == "tr" {
+                b.close(d, [name], [])
+            } else if b.in_svg > 0 {
+                b.close(d, [raw, name], ["svg"])
+            } else {
+                b.close(d, [name], ["table", "td", "th", "template"])
+            }
+            continue
+        }
+        let end = tag_end(h, lt + 1)
+        let tag = h[lt + 1..end]
+        let raw = full_name(h, lt + 1)
+        let name = if b.in_svg > 0 { raw } else { raw.ascii_lower_str() }
+        i = std.num.min(end + 1, n)
+        if whole && (name == "html" || name == "head" || name == "body") {
+            if name == "body" { b.start_body(mut d) }
+            let to = match name { "html" => top, "head" => b.head, _ => b.body }
+            for a in read_attrs(tag, false) { if d.attr(to, a.name) is .None { d.set_attr(to, a.name, a.value) } }
+            continue
+        }
+        if b.in_svg == 0 { b.make_room(d, name) }
+        let e = d.add(ELEMENT, name)
+        d.nodes[e.to_u64()].attrs = read_attrs(tag, b.in_svg > 0 || name == "svg")
+        b.place(mut d, e, name)
+        if is_raw(name) && b.in_svg == 0 {
+            let to = find_end(h, i, name)
+            if to > i {
+                let words = text_of(h[i..to])
+                let t = d.add(TEXT, if name == "title" || name == "textarea" { html.decode_entities(words) } else { words })
+                d.append(e, t)
+            }
+            i = std.num.min(std.bytes.find_byte(h, to, n, '>') + 1, n)
+            continue
+        }
+        if name == "template" {
+            let content = d.add(FRAGMENT, "")
+            d.contents.insert(e, content)
+            // One of these stands for the shadow of what it lies in.
+            let host = d.parent(e)
+            if whole && host != 0 && d.is_element(host) && !d.shadows.contains(host) && (d.attr(e, "shadowrootmode") is .Some(_) || d.attr(e, "shadowroot") is .Some(_)) {
+                d.detach(e)
+                d.set_shadow(host, content)
+            }
+        }
+        let closed = tag.len() > 0 && tag[tag.len() - 1] == '/'
+        if is_void(name) || (closed && b.in_svg > 0) { continue }
+        if name == "svg" { if closed { continue }; b.in_svg += 1 }
+        // A hostile page could nest without end, and what comes later follows the tree by calling itself.
+        if b.open.len() < 400 { b.open.push(e) }
+    }
+    if whole { b.start_body(mut d) }
+    d.version += 1
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, s: str, in_attribute: bool) {
+    let bytes: [u8] = s
+    for c in bytes {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => if in_attribute { out.push_byte(c) } else { out.push_str("&lt;") },
+            '>' => if in_attribute { out.push_byte(c) } else { out.push_str("&gt;") },
+            '"' => if in_attribute { out.push_str("&quot;") } else { out.push_byte(c) },
+            _ => out.push_byte(c),
+        }
+    }
+}
+
+/// Writes `n` as HTML, or only what it holds.
+pub fn Dom.write_html(d: Dom, n: u32, itself: bool, mut out: std.bytes.Bytes) {
+    let node = d.nodes[n.to_u64()]
+    if itself {
+        if node.kind == TEXT {
+            let above = node.parent
+            if above != 0 && is_raw(d.nodes[above.to_u64()].text) && !d.is(above, "textarea") && !d.is(above, "title") { out.push_str(node.text) } else { push_escaped(mut out, node.text, false) }
+            return
+        }
+        if node.kind == COMMENT {
+            out.push_str("<!--")
+            out.push_str(node.text)
+            out.push_str("-->")
+            return
+        }
+        if node.kind == ELEMENT {
+            out.push_byte('<')
+            out.push_str(node.text)
+            for a in node.attrs {
+                out.push_byte(' ')
+                out.push_str(a.name)
+                out.push_str("=\"")
+                push_escaped(mut out, a.value, true)
+                out.push_byte('"')
+            }
+            out.push_byte('>')
+            if is_void(node.text) { return }
+        }
+    }
+    let child = if d.contents.lookup(n) is .Some(c) { d.nodes[c.to_u64()].first } else { node.first }
+    while child != 0 {
+        d.write_html(child, true, mut out)
+        child = d.nodes[child.to_u64()].next
+    }
+    if itself && node.kind == ELEMENT {
+        out.push_str("</")
+        out.push_str(node.text)
+        out.push_byte('>')
+    }
+}

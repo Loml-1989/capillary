@@ -1,0 +1,691 @@
+/// What the user does in the window beyond clicking: selecting and copying, moving in fields, searching,
+/// zooming, and what the window shows for that over the page.
+namespace capillary
+
+/// A place in the text of the page: a node, and how many bytes into it.
+@derive(Copy)
+pub struct Spot { pub node: u32 = 0, pub at: u32 = 0 }
+
+/// What stands under a field to choose from.
+pub struct Menu { pub node: u32 = 0, pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub items: Vec<(u32, str)> = [], pub first: u64 = 0, pub on: u64 = 0 }
+
+/// What the user's hands are doing.
+pub struct Hand {
+    /// Goes up when something changes that shows over the page.
+    pub version: u64 = 0,
+    pub pressed: bool = false,
+    pub down_x: f32 = 0.0,
+    pub down_y: f32 = 0.0,
+    pub down_on: u32 = 0,
+    pub down_at: u64 = 0,
+    /// How many presses came quickly after each other.
+    pub count: u32 = 0,
+    /// The user holds the scroll bar.
+    pub grip: bool = false,
+    pub near_bar: bool = false,
+    /// The page has not claimed the press for itself, so text may be selected.
+    pub selecting: bool = false,
+    pub from: Spot = Spot {},
+    pub to: Spot = Spot {},
+    pub menu: Menu = Menu {},
+    pub finding: bool = false,
+    pub find: str = "",
+    pub found: Vec<(u32, u32, u32)> = [],
+    pub found_at: u64 = 0,
+    /// The shape of the pointer, by its number on the desktop.
+    pub cursor: u32 = 1,
+    pub link: str = "",
+    /// How far the wheel still has to carry the page.
+    pub coast: f32 = 0.0,
+    pub coast_at: u64 = 0,
+    /// For the window: text to put on the clipboard, and orders.
+    pub copy: Vec<str> = [],
+    pub wants_paste: bool = false,
+    pub wants_close: bool = false,
+    pub wants_full: bool = false,
+    /// What fields held before, for Ctrl+Z.
+    pub edits: Vec<(u32, str, u64)> = [],
+}
+
+const ROW: f32 = 28.0
+const MENU_ROWS: u64 = 12
+
+// ---- keys ----
+
+/// Splits `Ctrl+Shift+x` into the key and what is held with it: 1 Ctrl, 2 Shift, 4 Alt.
+pub fn split_key(key: str) -> (str, i64) {
+    let rest = key.clone()
+    let held: i64 = 0
+    for (name, bit) in [("Ctrl+", 1i64), ("Shift+", 2i64), ("Alt+", 4i64)] {
+        if rest.len() > name.len() && rest.starts_with(name) { rest = rest[name.len()..rest.len()].clone(); held |= bit }
+    }
+    (rest, held)
+}
+
+/// A key that the user presses. What belongs to the window is done here; the page gets the rest.
+pub fn Tab.user_key(mut t: Tab, key: str) needs { std.sys.Clock } {
+    let (name, held) = split_key(key)
+    let ctrl = held & 1 != 0
+    if t.hand.menu.node != 0 {
+        let last = t.hand.menu.items.len() - 1
+        match name {
+            "ArrowDown" => t.hand.menu.on = std.num.min(t.hand.menu.on + 1, last),
+            "ArrowUp" => t.hand.menu.on = t.hand.menu.on.saturating_sub(1),
+            "Home" => t.hand.menu.on = 0,
+            "End" => t.hand.menu.on = last,
+            "Enter" | "Space" => { let i = t.hand.menu.on; t.choose(i); return },
+            "Escape" | "Tab" => { t.hand.menu = Menu {}; t.hand.version += 1; return },
+            _ => if name.len() == 1 {
+                // To the next one that begins with this letter.
+                for k in 1..=last + 1 { let i = (t.hand.menu.on + k) % (last + 1); if t.hand.menu.items[i].1.ascii_lower_str().starts_with(name.ascii_lower_str()) { t.hand.menu.on = i; break } }
+            },
+        }
+        if t.hand.menu.on < t.hand.menu.first { t.hand.menu.first = t.hand.menu.on }
+        if t.hand.menu.on >= t.hand.menu.first + MENU_ROWS { t.hand.menu.first = t.hand.menu.on + 1 - MENU_ROWS }
+        t.hand.version += 1
+        return
+    }
+    if ctrl {
+        match name {
+            "f" => { t.hand.finding = true; let had = t.selected_text(); if !had.is_empty() && had.len() < 80 && !had.contains("\n") { t.hand.find = had }; t.search(); return },
+            "g" => { t.next_found(if held & 2 != 0 { -1 } else { 1 }); return },
+            "=" | "+" => { t.set_zoom(t.zoom * 1.1); return },
+            "-" | "_" => { t.set_zoom(t.zoom / 1.1); return },
+            "0" => { t.set_zoom(1.0); return },
+            "w" | "q" => { t.hand.wants_close = true; return },
+            _ => {},
+        }
+    }
+    if name == "F11" { t.hand.wants_full = true; return }
+    if t.hand.finding {
+        t.hand.version += 1
+        match name {
+            "Escape" => { t.hand.finding = false; t.hand.found = []; t.mark() },
+            "Enter" => t.next_found(if held & 2 != 0 { -1 } else { 1 }),
+            "Backspace" => if !t.hand.find.is_empty() { t.hand.find = if ctrl { "" } else { t.hand.find[0..t.hand.find.floor_char_boundary(t.hand.find.len() - 1)].clone() }; t.search() },
+            "Space" => { t.hand.find.push(" "); t.search() },
+            _ => if !ctrl && (name.len() == 1 || name.byte(0) >= 128) { t.hand.find.push(name); t.search() } else if ctrl && name == "v" { t.hand.wants_paste = true } else if ctrl && name == "a" { t.hand.find = ""; t.search() },
+        }
+        return
+    }
+    t.key(key)
+}
+
+/// What the user pastes goes to the page first, which may use it in its own way.
+pub fn Tab.paste(mut t: Tab, text: str) {
+    if text.is_empty() { return }
+    if t.hand.finding { t.hand.find.push(text.replace("\n", " ").trim()); t.search(); return }
+    if t.site.dom.focus == 0 { return }
+    if t.js { t.todo.push(Step.Call { what: 15, a: t.site.dom.focus.to_i64(), b: 0, s: text.clone(), then: .Insert { text: text.clone() } }) } else { t.insert_text(text) }
+}
+
+pub fn Tab.set_zoom(mut t: Tab, to: f32) {
+    // Close to 1 it means 1.
+    let to = std.num.clamp(if std.f32.abs(to - 1.0) < 0.04 { 1.0 } else { to }, 0.4, 4.0)
+    if to == t.zoom { return }
+    t.zoom = to
+}
+
+// ---- in fields ----
+
+/// Where the cursor of a field stands and where its selection began, in bytes.
+pub fn Dom.caret_span(d: Dom, n: u32, v: str) -> (u64, u64) {
+    if d.caret_in != n { return (v.len(), v.len()) }
+    (v.floor_char_boundary(std.num.min(d.anchor, v.len())), v.floor_char_boundary(std.num.min(d.caret, v.len())))
+}
+
+pub fn Tab.put_caret(mut t: Tab, n: u32, anchor: u64, caret: u64) {
+    t.site.dom.caret_in = n
+    t.site.dom.anchor = anchor
+    t.site.dom.caret = caret
+    t.hand.version += 1
+}
+
+/// Puts `text` in place of bytes `from` to `to` of a field, as typing does.
+pub fn Tab.splice(mut t: Tab, n: u32, from: u64, to: u64, text: str) {
+    let v = t.site.dom.value_of(n)
+    let (_, caret) = t.site.dom.caret_span(n, v)
+    if t.hand.edits.len() >= 60 { let _ = t.hand.edits.remove(0) ?? (0u32, "", 0u64) }
+    t.hand.edits.push((n, v.clone(), caret))
+    let clean = if t.site.dom.is(n, "textarea") { text.clone() } else { text.replace("\r", "").replace("\n", " ") }
+    t.site.dom.values.insert(n, "${v[0..from]}$clean${v[to..v.len()]}")
+    t.put_caret(n, from + clean.len(), from + clean.len())
+    t.site.dom.version += 1
+    if t.js { t.todo.push(Step.Call { what: 4, a: n.to_i64(), b: 1, s: if clean.is_empty() { "input" } else { "input\0$clean" }, then: .Nothing }) }
+}
+
+priv fn is_wordy(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 128 }
+/// The end of the word before or after a place.
+pub fn word_edge(v: str, at: u64, right: bool) -> u64 {
+    let b: [u8] = v
+    let i = at
+    if right {
+        while i < b.len() && !is_wordy(b[i]) { i += 1 }
+        while i < b.len() && is_wordy(b[i]) { i += 1 }
+    } else {
+        while i > 0 && !is_wordy(b[i - 1]) { i -= 1 }
+        while i > 0 && is_wordy(b[i - 1]) { i -= 1 }
+    }
+    i
+}
+priv fn step_left(v: str, at: u64) -> u64 { if at == 0 { 0 } else { v.floor_char_boundary(at - 1) } }
+priv fn step_right(v: str, at: u64) -> u64 {
+    let i = at + 1
+    let b: [u8] = v
+    while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+    std.num.min(i, b.len())
+}
+
+/// Moves in a text field, or edits it. Returns whether the key meant something there.
+pub fn Tab.field_key(mut t: Tab, n: u32, name: str, held: i64) -> bool {
+    let v = t.site.dom.value_of(n)
+    let (anchor, caret) = t.site.dom.caret_span(n, v)
+    let (low, high) = (std.num.min(anchor, caret), std.num.max(anchor, caret))
+    let (ctrl, shift, area) = (held & 1 != 0, held & 2 != 0, t.site.dom.is(n, "textarea"))
+    let secret = t.site.dom.attr_text(n, "type").eq_ignore_ascii_case("password")
+    let (row_start, row_end) = if area { row_around(v, caret) } else { (0u64, v.len()) }
+    let to = match name {
+        "ArrowLeft" => if ctrl { word_edge(v, caret, false) } else if low < high && !shift { low } else { step_left(v, caret) },
+        "ArrowRight" => if ctrl { word_edge(v, caret, true) } else if low < high && !shift { high } else { step_right(v, caret) },
+        "Home" => if ctrl { 0u64 } else { row_start },
+        "End" => if ctrl { v.len() } else { row_end },
+        "ArrowUp" => if !area { return false } else if row_start == 0 { 0u64 } else { let (a, z) = row_around(v, row_start - 1); v.floor_char_boundary(std.num.min(a + caret - row_start, z)) },
+        "ArrowDown" => if !area { return false } else if row_end == v.len() { v.len() } else { let (a, z) = row_around(v, row_end + 1); v.floor_char_boundary(std.num.min(a + caret - row_start, z)) },
+        "Backspace" => { if low < high { t.splice(n, low, high, "") } else if low > 0 { let from = if ctrl { word_edge(v, low, false) } else { step_left(v, low) }; t.splice(n, from, low, "") }; return true },
+        "Delete" => { if low < high { t.splice(n, low, high, "") } else if low < v.len() { let end = if ctrl { word_edge(v, low, true) } else { step_right(v, low) }; t.splice(n, low, end, "") }; return true },
+        "a" => if ctrl { t.put_caret(n, 0, v.len()); return true } else { return false },
+        "c" | "x" => {
+            if !ctrl || low == high { return false }
+            if !secret { t.hand.copy = [v[low..high].clone()]; if name == "x" { t.splice(n, low, high, "") } }
+            return true
+        },
+        "z" => {
+            if !ctrl { return false }
+            if t.hand.edits.is_empty() { return true }
+            let (of, old, at) = t.hand.edits.pop() catch { _ => return true }
+            if of == n {
+                t.site.dom.values.insert(n, old)
+                t.put_caret(n, at, at)
+                t.site.dom.version += 1
+                t.tell(n, "input")
+            }
+            return true
+        },
+        _ => return false,
+    }
+    t.put_caret(n, if shift { anchor } else { to }, to)
+    true
+}
+
+/// Where the line around a place begins and ends.
+priv fn row_around(v: str, at: u64) -> (u64, u64) {
+    let b: [u8] = v
+    let (a, z) = (at, at)
+    while a > 0 && b[a - 1] != '\n' { a -= 1 }
+    while z < b.len() && b[z] != '\n' { z += 1 }
+    (a, z)
+}
+
+/// The byte of `text` that is nearest to `x`, which counts from its beginning.
+pub fn Site.byte_at(mut p: Site, st: Style, text: str, from: u64, to: u64, x: f32) -> u64 needs { std.sys.Fs } {
+    let i = from
+    let pen: f32 = 0.0
+    while i < to {
+        let next = step_right(text, i)
+        let wide = span_width(mut p.fonts, st, text, i, next)
+        if x < pen + wide / 2.0 { return i }
+        pen += wide
+        i = next
+    }
+    to
+}
+
+/// The place in a field's text at a point of the page.
+priv fn Tab.field_spot(mut t: Tab, n: u32, x: f32, y: f32) -> u64 needs { std.sys.Fs } {
+    let v = t.site.dom.value_of(n)
+    let b = t.site.box_of[n.to_u64()]
+    if b == 0 || v.is_empty() { return 0 }
+    let k = t.site.boxes[b.to_u64()]
+    let e = t.site.edges(b, k.around)
+    let st = t.site.styles.list[t.site.boxes[b.to_u64()].style.to_u64()].clone()
+    let (left, wide) = (k.ax + e.border[3] + e.padding[3], k.w - e.across())
+    if t.site.dom.is(n, "textarea") {
+        let row = std.num.max((y - k.ay - e.border[0] - e.padding[0]) / line_height(st), 0.0).to_u64()
+        let (a, z) = row_around(v, 0)
+        for _ in 0..row { if z == v.len() { break }; let (c, d) = row_around(v, z + 1); a = c; z = d }
+        return t.site.byte_at(st, v, a, z, x - left)
+    }
+    if t.site.dom.attr_text(n, "type").eq_ignore_ascii_case("password") {
+        let dot = t.site.fonts.width(slot_of(st.face, st.bold, st.italic), "\u{2022}", st.size, st.spacing)
+        let i: u64 = 0
+        for _ in 0..std.num.max((x - left) / std.num.max(dot, 1.0) + 0.5, 0.0).to_u64() { i = step_right(v, i) }
+        return i
+    }
+    let (_, caret) = t.site.dom.caret_span(n, v)
+    let start = if t.site.dom.focus == n { field_start(left, wide, span_width(mut t.site.fonts, st, v, 0, caret)) } else { left }
+    t.site.byte_at(st, v, 0, v.len(), x - start)
+}
+
+/// Where a field's text begins, so that its cursor shows.
+pub fn field_start(x: f32, w: f32, caret: f32) -> f32 { if caret > w - 2.0 { x + w - 2.0 - caret } else { x } }
+
+// ---- selecting ----
+
+/// The text at a point of the page, or the nearest. With `top`, only text in that element counts.
+priv fn Tab.text_at(mut t: Tab, x: f32, y: f32, top: u32, exact: bool) -> Option<Spot> needs { std.sys.Fs } {
+    let best: f32 = if exact { 0.5 } else { 1000000.0 }
+    let found: Option<u64> = .None
+    for i in 0..t.site.pieces.len() {
+        let q = t.site.pieces[i]
+        if q.to <= q.from { continue }
+        let k = t.site.boxes[q.of.to_u64()]
+        if k.inside != .Text || k.made != 0 { continue }
+        let (px, py) = (k.ax + q.x, k.ay + q.y)
+        let dy = if y < py { py - y } else if y > py + q.h { y - py - q.h } else { 0.0 }
+        if dy * 8.0 >= best { continue }
+        let dx = if x < px { px - x } else if x > px + q.w { x - px - q.w } else { 0.0 }
+        let far = dy * 8.0 + dx
+        if far >= best || (top != 0 && !t.site.dom.is_under(k.node, top)) || !t.site.styles.list[k.style.to_u64()].visible { continue }
+        best = far
+        found = .Some(i)
+    }
+    let .Some(i) = found else { return .None }
+    let q = t.site.pieces[i]
+    let k = t.site.boxes[q.of.to_u64()]
+    let text = t.site.dom.nodes[k.node.to_u64()].text.clone()
+    let st = t.site.styles.list[k.style.to_u64()]
+    let at = t.site.byte_at(st, text, q.from.to_u64(), std.num.min(q.to.to_u64(), text.len()), x - k.ax - q.x)
+    .Some(Spot { node: k.node, at: at.to_u32() })
+}
+
+/// The selection in the order of the page, or nothing if it is empty.
+priv fn Tab.span(t: Tab) -> Option<(Spot, Spot)> {
+    let (a, z) = (t.hand.from, t.hand.to)
+    if a.node == 0 || z.node == 0 || a.node.to_u64() >= t.site.dom.nodes.len() || z.node.to_u64() >= t.site.dom.nodes.len() { return .None }
+    if a.node == z.node { return if a.at == z.at { .None } else if a.at < z.at { .Some((a, z)) } else { .Some((z, a)) } }
+    let i = a.node
+    while i != 0 { if i == z.node { return .Some((a, z)) }; i = t.site.dom.after_deep(i) }
+    .Some((z, a))
+}
+
+/// Each piece of text in the selection: its node, and from where to where.
+priv fn Tab.span_parts(t: Tab) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let .Some((a, z)) = t.span() else { return out }
+    let i = a.node
+    while i != 0 {
+        let node = t.site.dom.nodes[i.to_u64()]
+        if node.kind == TEXT && i.to_u64() < t.site.box_of.len() {
+            if t.site.box_of[i.to_u64()] != 0 {
+                let long = node.text.len().to_u32()
+                let (from, to) = (if i == a.node { std.num.min(a.at, long) } else { 0u32 }, if i == z.node { std.num.min(z.at, long) } else { long })
+                if to > from { out.push((i, from, to)) }
+            }
+        }
+        if i == z.node { break }
+        i = t.site.dom.after_deep(i)
+    }
+    out
+}
+
+/// The selected text as a person would write it down.
+pub fn Tab.selected_text(t: Tab) -> str {
+    let out = ""
+    let last_block = 0u32
+    for (n, from, to) in t.span_parts() {
+        let b = t.site.box_of[n.to_u64()]
+        let st = t.site.styles.list[t.site.boxes[b.to_u64()].style.to_u64()].clone()
+        let block = t.site.boxes[b.to_u64()].parent
+        while block > 1 && t.site.boxes[block.to_u64()].inside == .Inline { block = t.site.boxes[block.to_u64()].parent }
+        if last_block != 0 && block != last_block { out = out.trim_end(); out.push("\n") }
+        last_block = block
+        let v = t.site.dom.nodes[n.to_u64()].text
+        let part = v[v.floor_char_boundary(from.to_u64())..v.floor_char_boundary(to.to_u64())].clone()
+        if st.space == .Pre || st.space == .PreWrap { out.push(part); continue }
+        for c in part.chars() {
+            if c == ' ' || c == '\n' || c == '\t' || c == '\r' { if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") } } else { let one = std.bytes.Bytes.new(); push_char(mut one, c); out.push(one.into_str_lossy()) }
+        }
+    }
+    out.trim()
+}
+
+/// Hands the page's painter what to colour.
+pub fn Tab.mark(mut t: Tab) {
+    let marks = Map.new<u32, Vec<(u32, u32, u32)>>()
+    for (n, from, to) in t.span_parts() { marks.insert(n, [(from, to, 0x553B82F6u32)]) }
+    for i in 0..t.hand.found.len() {
+        let (n, from, to) = t.hand.found[i]
+        let l = marks.remove(n) ?? []
+        l.push((from, to, if i == t.hand.found_at { 0x99FF7A00u32 } else { 0x66FFD000 }))
+        marks.insert(n, l)
+    }
+    t.site.marks = marks
+    t.hand.version += 1
+}
+
+/// Forgets what belonged to the page before.
+pub fn Tab.let_go(mut t: Tab) {
+    let (version, finding, find) = (t.hand.version + 1, t.hand.finding, t.hand.find.clone())
+    let (full, close, copy) = (t.hand.wants_full, t.hand.wants_close, t.hand.copy.clone())
+    t.hand = Hand { version, finding, find, wants_full: full, wants_close: close, copy }
+    t.site.marks = Map.new<u32, Vec<(u32, u32, u32)>>()
+    t.site.dom.caret_in = 0
+}
+
+// ---- the mouse ----
+
+/// How large the handle of the scroll bar is, and how far down it stands.
+priv fn Tab.handle(t: Tab) -> Option<(f32, f32)> {
+    let (long, high) = (t.site.long, t.site.height)
+    if long <= high + 1.0 || high < 60.0 { return .None }
+    let size = std.num.max(high * high / long, 32.0)
+    .Some((size, t.site.scroll / (long - high) * (high - size)))
+}
+
+pub fn Tab.user_down(mut t: Tab, x: f32, y: f32) needs { std.sys.Clock } {
+    let quick = t.now.saturating_sub(t.hand.down_at) < 400_000_000 && std.f32.abs(x - t.hand.down_x) + std.f32.abs(y - t.hand.down_y) < 6.0
+    t.hand.count = if quick { t.hand.count % 3 + 1 } else { 1 }
+    t.hand.down_at = t.now
+    t.hand.down_x = x
+    t.hand.down_y = y
+    t.hand.selecting = false
+    t.hand.version += 1
+    t.hand.coast = 0.0
+    if t.hand.menu.node != 0 {
+        let m = t.hand.menu
+        let row = ((y - m.y) / ROW).to_i64()
+        let inside = x >= m.x && x < m.x + m.w && y >= m.y && row < std.num.min(m.items.len(), MENU_ROWS).to_i64()
+        if inside { t.choose(m.first + row.to_u64()) } else { t.hand.menu = Menu {} }
+        return
+    }
+    if x > t.site.width - 14.0 { if t.handle() is .Some((size, top)) {
+        t.hand.grip = true
+        // A press beside the handle brings it there.
+        if y < top || y > top + size { t.pull_bar(y - size / 2.0) }
+        t.hand.down_y = y - (t.handle() ?? (0.0f32, 0.0f32)).1
+        return
+    } }
+    t.hand.pressed = true
+    t.point_at(x, y)
+    let n = t.site.hit(x, y + t.site.scroll)
+    t.hand.down_on = n
+    if n == 0 { return }
+    t.mouse(n, "pointerdown", 1, .Nothing)
+    t.mouse(n, "mousedown", 1, .Down { node: n, x, y })
+}
+
+priv fn Tab.pull_bar(mut t: Tab, top: f32) {
+    let .Some((size, _)) = t.handle() else { return }
+    t.scroll_to(top / std.num.max(t.site.height - size, 1.0) * (t.site.long - t.site.height))
+}
+
+/// A press that the page left to the browser: it moves the focus and may begin a selection.
+pub fn Tab.pressed_on(mut t: Tab, n: u32, x: f32, y: f32) needs { std.sys.Fs } {
+    t.focus_at(n)
+    let (px, py) = (x, y + t.site.scroll)
+    if t.hand.from.node != 0 { t.hand.from = Spot {}; t.hand.to = Spot {}; t.mark() }
+    if t.is_text_field(n) {
+        let at = t.field_spot(n, px, py)
+        let v = t.site.dom.value_of(n)
+        if t.hand.count == 2 { t.put_caret(n, word_edge(v, step_right(v, at), false), word_edge(v, at, true)) } else if t.hand.count == 3 { t.put_caret(n, 0, v.len()) } else { t.put_caret(n, at, at) }
+        t.hand.selecting = t.hand.pressed
+        return
+    }
+    let .Some(s) = t.text_at(px, py, n, false) else { return }
+    t.hand.selecting = t.hand.pressed
+    t.hand.from = s
+    t.hand.to = s
+    if t.hand.count < 2 { return }
+    // Two presses take the word, three the paragraph.
+    let v = t.site.dom.nodes[s.node.to_u64()].text.clone()
+    if t.hand.count == 2 {
+        let start = word_edge(v, step_right(v, s.at.to_u64()), false)
+        t.hand.from = Spot { node: s.node, at: start.to_u32() }
+        t.hand.to = Spot { node: s.node, at: word_edge(v, start, true).to_u32() }
+    } else {
+        let b = t.site.boxes[t.site.box_of[s.node.to_u64()].to_u64()].parent
+        while b > 1 && t.site.boxes[b.to_u64()].inside == .Inline { b = t.site.boxes[b.to_u64()].parent }
+        let top = t.site.boxes[b.to_u64()].node
+        let i = t.site.dom.after_deep(top)
+        let first = true
+        while i != 0 && t.site.dom.is_under(i, top) {
+            if t.site.dom.nodes[i.to_u64()].kind == TEXT { if first { t.hand.from = Spot { node: i, at: 0 }; first = false }; t.hand.to = Spot { node: i, at: t.site.dom.nodes[i.to_u64()].text.len().to_u32() } }
+            i = t.site.dom.after_deep(i)
+        }
+    }
+    t.hand.selecting = false
+    t.mark()
+}
+
+pub fn Tab.user_move(mut t: Tab, x: f32, y: f32) needs { std.sys.Fs } {
+    if t.hand.grip { t.pull_bar(y - t.hand.down_y); return }
+    if t.hand.menu.node != 0 {
+        let m = t.hand.menu
+        let row = ((y - m.y) / ROW).to_i64()
+        if x >= m.x && x < m.x + m.w && y >= m.y && row < std.num.min(m.items.len(), MENU_ROWS).to_i64() && t.hand.menu.on != m.first + row.to_u64() { t.hand.menu.on = m.first + row.to_u64(); t.hand.version += 1 }
+        t.hand.cursor = 1
+        return
+    }
+    let near = x > t.site.width - 14.0 && t.handle() is .Some(_)
+    if near != t.hand.near_bar { t.hand.near_bar = near; t.hand.version += 1 }
+    if t.hand.pressed {
+        if t.hand.selecting && std.f32.abs(x - t.hand.down_x) + std.f32.abs(y - t.hand.down_y) > 3.0 {
+            if y < 0.0 || y > t.site.height { t.scroll_to(t.site.scroll + (if y < 0.0 { -24.0 } else { 24.0 })) }
+            let n = t.hand.down_on
+            if t.is_text_field(n) {
+                let at = t.field_spot(n, x, y + t.site.scroll)
+                if at != t.site.dom.caret { t.put_caret(n, t.site.dom.anchor, at) }
+            } else if t.text_at(x, y + t.site.scroll, 0, false) is .Some(s) { if s.node != t.hand.to.node || s.at != t.hand.to.at { t.hand.to = s; t.mark() } }
+            return
+        }
+        t.point_at(x, y)
+        // For pages that let things be dragged.
+        let n = t.site.dom.hover
+        if n != 0 && t.js && t.todo.len() < 6 { t.mouse(n, "pointermove", 1, .Nothing); t.mouse(n, "mousemove", 1, .Nothing) }
+        return
+    }
+    t.point_at(x, y)
+    t.look_under(x, y)
+}
+
+/// Chooses the shape of the pointer, and tells where a link leads.
+priv fn Tab.look_under(mut t: Tab, x: f32, y: f32) needs { std.sys.Fs } {
+    let n = t.site.dom.hover
+    let own: u32 = 0
+    if n != 0 { if t.site.box_of[n.to_u64()] != 0 { own = t.site.style_of(t.site.box_of[n.to_u64()]).cursor.to_u32() } }
+    let (link, usable) = ("", false)
+    let i = n
+    while i > ROOT {
+        if t.site.dom.nodes[i.to_u64()].kind == ELEMENT {
+            match t.site.dom.nodes[i.to_u64()].text {
+                "a" => if t.site.dom.attr(i, "href") is .Some(h) { usable = true; link = join_url(t.base, h.to_owned()) ?? ""; break },
+                "button" | "select" | "summary" | "label" => { usable = true; break },
+                _ => if t.site.dom.attr_text(i, "role") == "button" { usable = true; break },
+            }
+        }
+        i = t.site.dom.up(i)
+    }
+    if n != 0 && t.site.dom.is(n, "input") && !t.is_text_field(n) { usable = true }
+    let shape: u32 = if t.hand.near_bar { 1 } else if own > 1 { own } else if usable { 4 } else if own == 1 || n == 0 { 1 } else if t.is_text_field(n) || t.is_editable(n) || t.text_at(x, y + t.site.scroll, n, true) is .Some(_) { 9 } else { 1 }
+    t.hand.cursor = shape
+    if !is_web(link) || without_hash(link) == without_hash(t.url) { link = "" }
+    if link != t.hand.link { t.hand.link = link; t.hand.version += 1 }
+}
+
+pub fn Tab.user_up(mut t: Tab, x: f32, y: f32) needs { std.sys.Clock } {
+    if t.hand.grip { t.hand.grip = false; t.hand.version += 1; return }
+    if !t.hand.pressed { return }
+    t.hand.pressed = false
+    t.hand.selecting = false
+    let far = std.f32.abs(x - t.hand.down_x) + std.f32.abs(y - t.hand.down_y)
+    let n = t.site.hit(x, y + t.site.scroll)
+    if n == 0 { return }
+    t.mouse(n, "pointerup", 0, .Nothing)
+    t.mouse(n, "mouseup", 0, .Nothing)
+    // Whoever has dragged over text didn't mean the link in it.
+    if far >= 6.0 { return }
+    let on = if n == t.hand.down_on || t.site.dom.is_under(t.hand.down_on, n) { n } else if t.site.dom.is_under(n, t.hand.down_on) { t.hand.down_on } else { 0u32 }
+    if on == 0 { return }
+    t.click_only(on)
+    if t.hand.count == 2 { t.mouse(on, "dblclick", 0, .Nothing) }
+    if t.site.dom.is(on, "select") && t.site.dom.attr(on, "disabled") is .None { t.open_menu(on) }
+}
+
+/// A wheel turns in steps, which are smoothed; two fingers move the page as they go.
+pub fn Tab.user_wheel(mut t: Tab, by: f32, x: f32, y: f32, finger: bool, zoom: bool) {
+    t.restore = 0.0
+    if zoom { t.set_zoom(if by < 0.0 { t.zoom * 1.1 } else { t.zoom / 1.1 }); return }
+    if t.hand.menu.node != 0 {
+        let most = t.hand.menu.items.len().saturating_sub(MENU_ROWS)
+        t.hand.menu.first = if by > 0.0 { std.num.min(t.hand.menu.first + 1, most) } else { t.hand.menu.first.saturating_sub(1) }
+        t.hand.version += 1
+        return
+    }
+    t.x = x
+    t.y = y
+    if finger { t.hand.coast = 0.0; t.scroll_by(by * 1.5, x, y); return }
+    if t.hand.coast * by < 0.0 { t.hand.coast = 0.0 }
+    t.hand.coast = std.num.clamp(t.hand.coast + by * 7.0, -3000.0, 3000.0)
+}
+
+/// Lets the page glide on. Returns when to go on with that.
+pub fn Tab.glide_on(mut t: Tab) -> u64 {
+    if t.hand.coast == 0.0 { return std.u64.MAX }
+    if t.now < t.hand.coast_at { return t.hand.coast_at }
+    let part = t.hand.coast * 0.3
+    if std.f32.abs(part) < 1.0 { part = t.hand.coast }
+    t.hand.coast -= part
+    t.scroll_by(part, t.x, t.y)
+    t.hand.coast_at = t.now + 16_000_000
+    if t.hand.coast == 0.0 { std.u64.MAX } else { t.hand.coast_at }
+}
+
+// ---- fields to choose from ----
+
+priv fn Tab.open_menu(mut t: Tab, n: u32) {
+    let .Some((x, y, w, h)) = t.site.rect_of(n) else { return }
+    let m = Menu { node: n, x, w: std.num.max(w, 120.0) }
+    let now = t.site.dom.chosen_option(n)
+    let i = t.site.dom.after(n, n)
+    while i != 0 {
+        if t.site.dom.is(i, "option") && t.site.dom.attr(i, "disabled") is .None { if i == now { m.on = m.items.len() }; m.items.push((i, t.site.dom.words(i).trim())) }
+        i = t.site.dom.after(i, n)
+    }
+    if m.items.is_empty() { return }
+    let high = std.num.min(m.items.len(), MENU_ROWS).to_f32() * ROW
+    let top = y - t.site.scroll
+    m.y = if top + h + high <= t.site.height || top < high { top + h } else { top - high }
+    m.x = std.num.clamp(x, 0.0, std.num.max(t.site.width - m.w, 0.0))
+    m.first = std.num.min(m.on.saturating_sub(MENU_ROWS / 2), m.items.len().saturating_sub(MENU_ROWS))
+    t.hand.menu = m
+    t.hand.version += 1
+}
+
+priv fn Tab.choose(mut t: Tab, i: u64) {
+    let m = std.mem.replace(mut t.hand.menu, Menu {})
+    t.hand.version += 1
+    if i >= m.items.len() || !t.site.dom.is(m.items[i].0, "option") { return }
+    let v = t.site.dom.option_value(m.items[i].0)
+    t.set_value(m.node, v)
+}
+
+// ---- searching ----
+
+/// Finds all places with the text, and shows the first from here on.
+pub fn Tab.search(mut t: Tab) {
+    t.hand.found = []
+    t.hand.found_at = 0
+    let want = t.hand.find.ascii_lower_str()
+    if !want.is_empty() {
+        let i = t.site.dom.after_deep(ROOT)
+        while i != 0 && t.hand.found.len() < 2000 {
+            if t.site.dom.nodes[i.to_u64()].kind == TEXT && i.to_u64() < t.site.box_of.len() && t.site.box_of[i.to_u64()] != 0 {
+                let low = t.site.dom.nodes[i.to_u64()].text.ascii_lower_str()
+                let at: u64 = 0
+                while at < low.len() {
+                    let k = std.bytes.find(low, at, low.len(), want)
+                    if k >= low.len() { break }
+                    t.hand.found.push((i, k.to_u32(), (k + want.len()).to_u32()))
+                    at = k + want.len()
+                }
+            }
+            i = t.site.dom.after_deep(i)
+        }
+        for k in 0..t.hand.found.len() { if t.place_of(k) is .Some((_, y, _, _)) { if y >= t.site.scroll { t.hand.found_at = k; break } } }
+        t.show_found()
+    }
+    t.mark()
+}
+
+priv fn Tab.next_found(mut t: Tab, by: i64) {
+    let n = t.hand.found.len().to_i64()
+    if n == 0 { return }
+    t.hand.found_at = ((t.hand.found_at.to_i64() + by + n) % n).to_u64()
+    t.show_found()
+    t.mark()
+}
+
+/// Where a place that was found is on the page: that of its first letter.
+priv fn Tab.place_of(t: Tab, k: u64) -> Option<(f32, f32, f32, f32)> {
+    let (n, from, _) = t.hand.found[k]
+    if n.to_u64() >= t.site.box_of.len() { return .None }
+    let b = t.site.box_of[n.to_u64()]
+    for q in t.site.pieces { if q.of == b && from >= q.from && from < q.to { let j = t.site.boxes[b.to_u64()]; return .Some((j.ax + q.x, j.ay + q.y, q.w, q.h)) } }
+    .None
+}
+
+priv fn Tab.show_found(mut t: Tab) {
+    if t.hand.found_at >= t.hand.found.len() { return }
+    t.show_node(t.site.dom.parent(t.hand.found[t.hand.found_at].0), false)
+    if t.place_of(t.hand.found_at) is .Some((_, y, _, h)) { if y < t.site.scroll + 50.0 || y + h > t.site.scroll + t.site.height - 20.0 { t.scroll_to(y - t.site.height / 3.0) } }
+}
+
+// ---- what shows over the page ----
+
+pub fn Tab.paint_over(mut t: Tab, mut c: Canvas) needs { std.sys.Fs } {
+    c.scale = t.site.scale
+    let (w, h, top) = (t.site.width, t.site.height, t.site.scroll)
+    let all = Clip { x0: 0.0, y0: top, x1: w, y1: top + h }
+    let emoji = Map.new<u64, Vec<u32>>()
+    let small = Style { face: .Sans, size: 13.0 }
+    if t.handle() is .Some((size, y)) {
+        let wide: f32 = if t.hand.near_bar || t.hand.grip { 9.0 } else { 5.0 }
+        c.fill_round(all, w - wide - 3.0, top + y + 2.0, wide, size - 4.0, [wide / 2.0, wide / 2.0, wide / 2.0, wide / 2.0], if t.hand.grip { 0xCC707070 } else { 0x88808080 }, .None)
+    }
+    if !t.hand.link.is_empty() {
+        let text = shortened(t.hand.link, 90)
+        let wide = std.num.min(t.site.fonts.width(slot_of(.Sans, false, false), text, 13.0, 0.0) + 18.0, w * 0.8)
+        let y = top + h - 26.0
+        c.fill_round(all, 0.0, y, wide, 26.0, [0.0, 7.0, 0.0, 0.0], 0xF0282428, .None)
+        let _ = draw_text(mut t.site.fonts, mut c, all.cut(0.0, y, wide - 4.0, 26.0), text, 0, text.len(), 8.0, y + 17.5, small, 0xFFF1EEEE, mut emoji)
+    }
+    if t.hand.finding {
+        let (x, y, wide) = (std.num.max(w - 330.0, 4.0), top + 10.0, std.num.min(310.0, w - 8.0))
+        let count = if t.hand.find.is_empty() { "Find on this page" } else if t.hand.found.is_empty() { "nothing" } else { "${t.hand.found_at + 1} of ${t.hand.found.len()}" }
+        c.fill_round(all, x - 1.0, y - 1.0, wide + 2.0, 38.0, [11.0, 11.0, 11.0, 11.0], 0x40000000, .None)
+        c.fill_round(all, x, y, wide, 36.0, [10.0, 10.0, 10.0, 10.0], 0xFFFFFFFF, .None)
+        let long = t.site.fonts.width(slot_of(.Sans, false, false), count, 13.0, 0.0)
+        let _ = draw_text(mut t.site.fonts, mut c, all, count, 0, count.len(), if t.hand.find.is_empty() { x + 16.0 } else { x + wide - long - 12.0 }, y + 23.0, small, 0xFF857A7A, mut emoji)
+        let text = t.hand.find.clone()
+        let end = draw_text(mut t.site.fonts, mut c, all.cut(x + 10.0, y, wide - long - 34.0, 36.0), text, 0, text.len(), x + 12.0, y + 23.0, Style { face: .Sans, size: 14.0 }, 0xFF221C1C, mut emoji)
+        c.fill(all, end + 1.0, y + 10.0, 1.0, 17.0, 0xFFC8102E)
+    }
+    if t.hand.menu.node != 0 {
+        let rows = std.num.min(t.hand.menu.items.len(), MENU_ROWS)
+        let (x, y, wide) = (t.hand.menu.x, top + t.hand.menu.y, t.hand.menu.w)
+        c.fill_round(all, x - 1.0, y - 1.0, wide + 2.0, rows.to_f32() * ROW + 2.0, [7.0, 7.0, 7.0, 7.0], 0x50000000, .None)
+        c.fill_round(all, x, y, wide, rows.to_f32() * ROW, [6.0, 6.0, 6.0, 6.0], 0xFFFFFFFF, .None)
+        for r in 0..rows {
+            let i = t.hand.menu.first + r
+            if i >= t.hand.menu.items.len() { break }
+            let line = y + r.to_f32() * ROW
+            if i == t.hand.menu.on { c.fill_round(all, x + 2.0, line + 2.0, wide - 4.0, ROW - 4.0, [5.0, 5.0, 5.0, 5.0], 0xFFE3EDFD, .None) }
+            let text = t.hand.menu.items[i].1.clone()
+            let _ = draw_text(mut t.site.fonts, mut c, all.cut(x, line, wide - 8.0, ROW), text, 0, text.len(), x + 10.0, line + 19.0, Style { face: .Sans, size: 14.0 }, 0xFF221C1C, mut emoji)
+        }
+        let n = t.hand.menu.items.len()
+        if n > rows { c.fill_round(all, x + wide - 6.0, y + t.hand.menu.first.to_f32() / n.to_f32() * rows.to_f32() * ROW + 3.0, 3.0, rows.to_f32() / n.to_f32() * rows.to_f32() * ROW - 6.0, [1.5, 1.5, 1.5, 1.5], 0x88808080, .None) }
+    }
+}
+
+priv fn shortened(t: str, most: u64) -> str { if t.len() <= most { t.clone() } else { "${t[0..t.floor_char_boundary(most)]}\u{2026}" } }

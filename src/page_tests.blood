@@ -1,0 +1,55 @@
+namespace capillary
+
+test "words, headings, lists and white space" {
+    let p = read_page("<title> A &amp; B </title><h1>Hello\n  <b>there</b></h1><p>One<br>two&nbsp;three<ul><li>a<li><div><p>b</p></div></li><li></li></ul>end")
+    assert p.title == "A & B"
+    assert p.text == "# Hello there\n\nOne\ntwo three\n\n- a\n- b\n\nend"
+}
+
+test "links get numbers and useless ones don't" {
+    let p = read_page("Go <a href='/x?a=1&amp;b=2'><img alt=Home> now</a>, <a href=#top>up</a> <a href=\"javascript:x()\">js</a> <a href=/i><i></i></a><a href=/y aria-label=Menu></a>")
+    assert p.text == "Go [1 Home now], up js [2 Menu]"
+    let .Link { href } = p.refs[0] else { assert false; return }
+    assert href == "/x?a=1&b=2"
+    assert p.refs.len() == 2
+}
+
+test "what a page hides is not read, but its hidden fields are kept" {
+    let p = read_page("a<div style='display: none'>evil<div>x</div><input type=hidden name=t value=9></div>b<p hidden>no</p><script>if (a<b) '</p>'</script><!-- <p> -->c<svg><title>s</title></svg>")
+    assert p.text == "a\nbc"
+    assert p.title == ""
+    assert p.fields.len() == 1 && p.fields[0].name == "t" && p.fields[0].value == "9"
+}
+
+test "a hidden element without an end doesn't swallow the page" {
+    assert read_page("<div hidden>one<p>two").text == "one\n\ntwo"
+}
+
+test "forms" {
+    let p = read_page("<form id=f action=/s method=POST><input name=q placeholder='Find it' value=cat><input type=password name=p value=secret><input type=checkbox name=c checked><select name=s><option value=1>One<option value=2 selected>Two</select><button name=go value=1>Go <b>on</b></button></form><button>dead</button><textarea form=f name=n>x&lt;</textarea>")
+    assert p.text == "[1 text q (Find it) = cat] [2 password p] [3 checkbox c on (on)] [4 select s = 2 of One, Two] [5 button Go on]\ndead[6 textarea n = x<]"
+    assert p.forms.len() == 1 && p.forms[0].post
+    assert p.fields[5].form == .Some(0)
+}
+
+test "tables and preformatted text" {
+    let p = read_page("<table><tr><th>a<th>b<tr><td>1</td><td>2</td></table><pre>x\n  y</pre>z")
+    assert p.text == "a | b\n1 | 2\n\n```\nx\n  y\n```\n\nz"
+}
+
+test "broken HTML doesn't trap" {
+    for s in ["", "<", "<a", "<a href", "<a href=", "<a href='", "</", "<!", "<!--", "<select><option", "<title>", "<textarea>x", "&", "a < b", "<p =>x", "<pre>", "\u{e9}<\u{e9}>", "<input", "<div hidden", "<?x"] {
+        let _ = read_page(s)
+    }
+    assert read_page("a < b").text == "a < b"
+}
+
+test "a dropped link leaves no white space or separator of its own" {
+    assert read_page("<p>a</p><a href=/x><i></i></a><p>b</p>").text == "a\n\nb"
+    assert read_page("<table><tr><td>1.<td><a href=/v><i></i></a><td>x</table>").text == "1. | x"
+}
+
+test "a hidden check box is kept for its form but not shown" {
+    let p = read_page("<form><input type=checkbox name=c checked hidden>x</form>")
+    assert p.text == "x" && p.refs.is_empty() && p.fields[0].on
+}

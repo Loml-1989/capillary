@@ -1,0 +1,52 @@
+namespace capillary
+
+priv fn styled(css: str, body: str) -> (Dom, Styles) {
+    let d = Dom.new()
+    d.read_html(ROOT, body, true)
+    let sheet = Sheet {}
+    sheet.read(USER_SHEET)
+    sheet.read(css)
+    let s = style_page(d, mut sheet)
+    (d, s)
+}
+
+priv fn look(css: str, body: str, name: str) -> Style {
+    let (d, s) = styled(css, body)
+    s.list[s.of[d.find(ROOT, name).to_u64()].to_u64()]
+}
+
+test "colours" {
+    assert read_color("#abc") == .Some(0xFFAABBCC)
+    assert read_color("rgb(1 2 3 / 50%)") == .Some(0x80010203)
+    assert read_color("rgba(1,2,3,.5)") == .Some(0x80010203)
+    assert read_color("hsl(120, 100%, 50%)") == .Some(0xFF00FF00)
+    assert read_color("Red") == .Some(0xFFFF0000)
+    assert read_color("color-mix(in srgb, #000 50%, #fff)") == .Some(0xFF808080)
+    assert read_color("oklch(1 0 0)") == .Some(0xFFFFFFFF)
+    assert read_color("nope") is .None
+}
+
+test "the cascade" {
+    assert look("p{color:red} .a{color:lime} p{color:blue}", "<p class=a>", "p").color == 0xFF00FF00
+    assert look("p{color:red!important} p{color:blue}", "<p style='color:lime'>", "p").color == 0xFFFF0000
+    assert look("div{color:red;border:1px solid}", "<div><p>", "p").color == 0xFFFF0000
+    assert look("@layer a,b; @layer b{p{color:lime}} @layer a{p.x{color:red}}", "<p class=x>", "p").color == 0xFF00FF00
+    assert look("p{font-size:2em;margin:1em}", "<p>", "p").margin[0] == .Px { v: 32.0 }
+}
+
+test "variables and calc" {
+    assert look(":root{--c:lime;--d:var(--c)} p{color:var(--d)}", "<p>", "p").color == 0xFF00FF00
+    assert look("p{color:var(--no, blue)}", "<p>", "p").color == 0xFF0000FF
+    assert look(":root{--a:var(--b);--b:var(--a)} p{color:var(--a)}", "<p>", "p").color == 0xFF000000
+    assert look("p{width:calc(2 * (10px + 1rem))}", "<p>", "p").width == .Px { v: 52.0 }
+    let (d, s) = styled("p{width:min(50%, 300px)} b{width:clamp(10px, 100% - 20px, 90px)}", "<p><b>")
+    let p = s.list[s.of[d.find(ROOT, "p").to_u64()].to_u64()]
+    let b = s.list[s.of[d.find(ROOT, "b").to_u64()].to_u64()]
+    assert s.px(p.width, 1000.0) == 300.0 && s.px(p.width, 100.0) == 50.0
+    assert s.px(b.width, 50.0) == 30.0 && s.px(b.width, 500.0) == 90.0
+}
+
+test "elements that look the same share a style" {
+    let (_, s) = styled("li{color:red}", "<ul><li>a<li>b<li>c<li>d</ul>")
+    assert s.list.len() < 12
+}

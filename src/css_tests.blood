@@ -1,0 +1,53 @@
+namespace capillary
+
+priv const PAGE: str = "<ul id=u class='x y'><li>a<li class=b>b<li data-k='one two'>c</ul><p>d</p><input type=checkbox checked><a href='/q'>e</a>"
+
+priv fn hits(selector: str) -> str {
+    let d = Dom.new()
+    d.read_html(ROOT, PAGE, true)
+    let out = ""
+    for n in d.select(ROOT, selector, false) catch { BadSelector { .. } => return "bad" } { out.push(d.words(n)); out.push(";") }
+    out
+}
+
+test "selectors" {
+    assert hits("li") == "a;b;c;"
+    assert hits("ul.x.y > li:first-child, p") == "a;d;"
+    assert hits("#u li + li") == "b;c;"
+    assert hits("li.b ~ li") == "c;"
+    assert hits("li:not(.b)") == "a;c;"
+    assert hits("li:nth-child(2n+1)") == "a;c;"
+    assert hits("li:last-of-type") == "c;"
+    assert hits("[data-k~=two]") == "c;"
+    assert hits("a[href^=\"/\"]:any-link") == "e;"
+    assert hits("ul:has(.b) + p") == "d;"
+    assert hits(":is(p, a)") == "d;e;"
+    assert hits("input:checked") == ";"
+    assert hits("div p") == ""
+    assert hits("li::before") == "a;b;c;"
+    assert hits("..") == "bad"
+}
+
+priv fn sheet_of(source: str) -> Sheet {
+    let s = Sheet {}
+    s.read(source)
+    s
+}
+
+test "rules, media queries, layers and nesting" {
+    let s = sheet_of("/* x */ a{color:red;foo:1} @media (max-width: 400px){b{color:red}} @media screen and (min-width:600px){i{color:red}} @import url('a.css'); @layer lo{p{color:red}} .a{color:blue;&:hover{color:red} .c &{margin:0}}")
+    assert s.rules.len() == 6
+    assert s.imports == ["a.css"]
+    assert s.rules[2].rank < s.rules[0].rank
+}
+
+test "media queries" {
+    assert media_holds("(400px <= width < 1200px)", 1000.0, 800.0)
+    assert !media_holds("print, (max-width: 10em)", 1000.0, 800.0)
+    assert media_holds("not all and (min-width: 2000px)", 1000.0, 800.0)
+    assert media_holds("(min-width: 2000px) or (orientation: landscape)", 1000.0, 800.0)
+}
+
+test "broken sheets don't trap" {
+    for s in ["", "{", "}", "a{", "a{b", "a{b:", "@media", "@media{", "@import", "@import x", "a{color:red", "\"", "/*", "a[", "a[=]{b:c}", ":is({color:red}", "a:not(){color:red}", "\\", "@layer", "a{b:c}}}d{color:red}"] { let _ = sheet_of(s) }
+}

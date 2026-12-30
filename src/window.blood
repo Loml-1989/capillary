@@ -1,0 +1,98 @@
+/// The browser's end of the engine, which runs as a process of its own (see engine.blood) and only while
+/// it is wanted.
+namespace capillary
+
+/// How long the engine may take for one answer. It gives up on a page sooner by itself.
+priv const ANSWER_MS: u64 = 45_000
+
+pub linear struct Window {
+    priv child: std.sys.IoChild,
+    priv input: std.bytes.Bytes,
+    pub shown: bool,
+}
+
+/// Said whenever the engine has ended.
+pub const GONE: str = "the page's process ended"
+
+/// What the engine says of its page.
+pub struct Seen { pub address: str, pub said: str, pub status: u16, pub html: str }
+
+/// Starts the engine. Unless `local` is set it stays off this computer's own network.
+pub fn Window.open(local: bool) -> Window needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args.push("tab")
+    if local { cmd.args.push("--local") }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch {
+        _ => fail Trouble { why: "the engine could not be started" },
+    }
+    Window { child: move child, input: std.bytes.Bytes.new(), shown: false }
+}
+
+/// Ends the engine. It goes by itself as soon as nobody can give it orders.
+pub fn Window.close(move w: Window) needs { std.sys.Process } {
+    let Window { child, .. } = move w
+    child.close_stdin()
+    if (child.wait_within(1_000_000_000) ?? .None) is .Some(_) { let _ = child.close_exit() ?? std.sys.Exit.Code { code: 0 } } else { child.abort() }
+}
+
+/// Gives an order and waits for the answer.
+priv fn Window.ask(mut w: Window, fields: [str]) -> Vec<u8> needs { std.sys.Clock } fails { Trouble } {
+    w.child.write_all(packed(fields)) catch { std.sys.IoError { .. } => fail Trouble { why: GONE } }
+    let start = std.sys.Clock.now()
+    while true {
+        if w.input.len() >= 5 {
+            let n = length_at(w.input.view_of())
+            if n > 0 && w.input.len() >= 4 + n {
+                let good = w.input.view_of()[4] == 1
+                let bytes = w.input.view_range(5, 4 + n).to_vec()
+                w.input.consume(4 + n)
+                if !good { fail Trouble { why: std.text.from_utf8_lossy(bytes) } }
+                return bytes
+            }
+        }
+        let spent = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if spent >= ANSWER_MS { break }
+        let more = w.child.read_stdout_within(mut w.input, (ANSWER_MS - spent) * 1_000_000) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break,
+            std.sys.IoError { .. } => fail Trouble { why: GONE },
+        }
+        if more == 0 { fail Trouble { why: GONE } }
+    }
+    // An answer that comes later would be taken for that to the next order.
+    fail Trouble { why: GONE }
+}
+
+pub fn Window.tell(mut w: Window, fields: [str]) needs { std.sys.Clock } fails { Trouble } { let _ = w.ask(fields)? }
+
+pub fn Window.go(mut w: Window, url: str) needs { std.sys.Clock } fails { Trouble } { w.tell(["go", url.clone()])? }
+pub fn Window.back(mut w: Window) needs { std.sys.Clock } fails { Trouble } { w.tell(["back"])? }
+
+/// Shows the page to the user, or stops that.
+pub fn Window.show(mut w: Window, on: bool) needs { std.sys.Clock } fails { Trouble } { w.tell([if on { "show" } else { "hide" }])?; w.shown = on }
+
+/// The cookies that sites have set since this was last asked: host, path, whether over HTTPS, and line.
+pub fn Window.news(mut w: Window) -> str needs { std.sys.Clock } fails { Trouble } { std.text.from_utf8_lossy(w.ask(["news"])?) }
+
+/// Whether the user still sees the window, who may have closed it.
+pub fn Window.is_shown(mut w: Window) -> bool needs { std.sys.Clock } { let said = w.ask(["shown"]) catch { Trouble { .. } => return false }; !said.is_empty() }
+
+/// The page as it is now.
+pub fn Window.snapshot(mut w: Window) -> Seen needs { std.sys.Clock } fails { Trouble } {
+    let all = std.text.from_utf8_lossy(w.ask(["snap"])?)
+    let (address, rest) = cut_two(all)
+    let (said, rest) = cut_two(rest)
+    let (status, html) = cut_two(rest)
+    Seen { address, said, status: (std.num.parse_u64(status) catch { _ => 0 }).to_u16(), html }
+}
+
+/// Clicks an element, whose number the snapshot gave.
+pub fn Window.click(mut w: Window, mark: u64) needs { std.sys.Clock } fails { Trouble } { w.tell(["click", "$mark"])? }
+pub fn Window.fill(mut w: Window, mark: u64, text: str, enter: bool) needs { std.sys.Clock } fails { Trouble } { w.tell(["fill", "$mark", if enter { "1" } else { "0" }, text.replace("\0", "")])? }
+/// Clicks at a place, given in pixels of the picture.
+pub fn Window.tap(mut w: Window, x: i64, y: i64) needs { std.sys.Clock } fails { Trouble } { w.tell(["tap", "$x", "$y"])? }
+/// Types into whatever has the focus, then presses `key` unless that is empty.
+pub fn Window.type_text(mut w: Window, text: str, key: str) needs { std.sys.Clock } fails { Trouble } { w.tell(["type", key.clone(), text.replace("\0", "")])? }
+pub fn Window.scroll(mut w: Window, by: i64) needs { std.sys.Clock } fails { Trouble } { w.tell(["scroll", "$by"])? }
+
+/// A picture of the page, as Base64 of a JPEG. One of its pixels is one of `tap`.
+pub fn Window.picture(mut w: Window) -> str needs { std.sys.Clock } fails { Trouble } { std.enc.base64_str(w.ask(["shot"])?, .Standard) }

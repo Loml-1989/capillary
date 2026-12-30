@@ -1,0 +1,697 @@
+/// The browser: one page at a time, its cookies, and the way back.
+namespace capillary
+
+pub const VERSION: str = "0.1.0"
+
+/// Says honestly what it is, since many sites refuse a client that doesn't.
+priv const USER_AGENT: str = ENGINE_AGENT
+
+/// The most of a page to fetch, and what it may grow to when unpacked.
+priv const MAX_WIRE_BYTES: u64 = 4_194_304
+priv const MAX_PAGE_BYTES: u64 = 8_388_608
+priv const TIME_LIMIT_MS: u64 = 30_000
+priv const MAX_REDIRECTS: u64 = 10
+priv const MAX_HISTORY: u64 = 50
+
+/// How much of a page to show at once.
+priv const SHOWN_BYTES: u64 = 8000
+/// A page with scripts and less text than this is run in the engine.
+priv const SCANT_BYTES: u64 = 400
+priv const SHOWN_LINKS: u64 = 100
+priv const SHOWN_HITS: u64 = 20
+/// How much of a long line to show around what was found in it.
+priv const HIT_BYTES: u64 = 240
+
+/// Why something didn't work, in a sentence.
+pub struct Trouble { pub why: str }
+
+pub linear struct Browser {
+    priv page: Page,
+    priv at: Option<http.Url>,
+    priv status: u16,
+    priv jar: http.CookieJar,
+    /// The same cookies with all that belongs to them, to hand on to the engine or keep.
+    priv baked: Map<str, Baked>,
+    /// The file in which logins are kept, or empty, and what has changed since they last were.
+    priv keeps: str,
+    priv changed: Map<str, Option<Baked>>,
+    /// Addresses of earlier pages, the latest last. The pages are fetched again, not kept.
+    priv past: Vec<str>,
+    /// The engine that runs scripts and draws pages, or none. While it runs, everything happens there.
+    priv windows: Vec<Window>,
+    /// Whether addresses on this computer and its network are allowed.
+    priv local: bool,
+}
+
+/// Starts with the cookies that the user has chosen.
+pub fn Browser.new(local: bool) -> Browser needs { Vault, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let choice = chosen()
+    let shut: u64 = 0
+    let given = cookies_for(choice, mut shut) catch { Trouble { why } => { std.sys.Stdio.eprintln("capillary: no cookies are used: $why"); [] } }
+    let b = Browser {
+        page: Page {},
+        at: .None,
+        status: 0,
+        jar: http.CookieJar.new(http.CookieJarLimits { max_cookies: MAX_COOKIES })?,
+        baked: Map.new<str, Baked>(),
+        keeps: if choice.source == "own" { own_file() } else { "" },
+        changed: Map.new<str, Option<Baked>>(),
+        past: [],
+        windows: Vec.new_linear<Window>(),
+        local,
+    }
+    let now = now_s()
+    for c in given { b.learn(c.host, c.path, true, c.line(now)) }
+    b.changed = Map.new<str, Option<Baked>>()
+    b
+}
+
+/// Takes a cookie, as the line that a site at `host` sent.
+priv fn Browser.learn(mut b: Browser, host: str, path: str, secure: bool, line: str) needs { std.sys.Clock } {
+    let now = now_s()
+    if !b.jar.store_set_cookie(host, path, secure, line, now) { return }
+    // The jar has read the line. Look up what it made of it.
+    let parts = split_plain(line, ";")
+    let name = parts[0][0..parts[0].find("=") ?? 0].trim()
+    let plain = path[0..path.find("?") ?? path.len()].clone()
+    let (at, on) = (plain[0..std.num.max(std.bytes.rfind_byte(plain, '/') ?? 0, 1)].clone(), host.clone())
+    for i in 1..parts.len() {
+        let cut = parts[i].find("=") catch { _ => continue }
+        let (word, value) = (parts[i][0..cut].trim().ascii_lower_str(), parts[i][cut + 1..parts[i].len()].trim())
+        if word == "path" && value.starts_with("/") { at = value } else if word == "domain" && !value.is_empty() { on = (if value.starts_with(".") { value[1..value.len()].clone() } else { value }).ascii_lower_str() }
+    }
+    let made: Option<Baked> = .None
+    for c in b.jar.matching_cookies(on, at, true, now) {
+        if c.name == name && c.domain == on && c.path == at { made = .Some(Baked { host: c.domain.clone(), path: c.path.clone(), name: c.name.clone(), value: c.value.clone(), wide: !c.host_only, secure: c.secure, hidden: c.http_only, until: c.expires_at ?? 0 }) }
+    }
+    let key = cookie_key(name, on, at)
+    if !b.keeps.is_empty() { b.changed.insert(key.clone(), made.clone()) }
+    if made is .Some(c) { if b.baked.len() < 2 * MAX_COOKIES || b.baked.contains(key) { b.baked.insert(key, c.clone()) } } else { let _ = b.baked.remove(key) }
+}
+
+/// Fetches from the engine which cookies sites have set there.
+priv fn Browser.hear(mut b: Browser) needs { std.sys.Clock } {
+    if b.windows.is_empty() { return }
+    let f = split_plain(b.windows[0].news() catch { Trouble { .. } => return }, "\0")
+    let i: u64 = 0
+    while i + 3 < f.len() { b.learn(f[i], f[i + 1], f[i + 2] == "1", f[i + 3]); i += 4 }
+}
+
+/// Writes down new logins, if the user wants them kept.
+pub fn Browser.save(mut b: Browser) needs { Vault, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if b.keeps.is_empty() { return }
+    b.hear()
+    if b.changed.is_empty() { return }
+    save_own(b.keeps, b.changed)?
+    b.changed = Map.new<str, Option<Baked>>()
+}
+
+/// Whether the user still sees the window.
+pub fn Browser.is_shown(mut b: Browser) -> bool needs { std.sys.Clock } { !b.windows.is_empty() && b.windows[0].is_shown() }
+
+/// Ends the browser and its window.
+pub fn Browser.close(move b: Browser) needs { Vault, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    b.save() catch { Trouble { .. } => {} }
+    let Browser { windows, .. } = move b
+    Vec.drain_with(move windows) { move w => w.close() }
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn is_awkward(c: u8) -> bool { match c { '`' | '\\' | '|' | '^' | '"' | '<' | '>' | '{' | '}' | 0x7F => true, _ => false } }
+
+/// Percent-encodes what pages put in links although it isn't allowed there, and drops line breaks.
+pub fn clean_link(href: str) -> str {
+    let out = std.text.with_capacity(href.len())
+    let t = href.trim()
+    let b: [u8] = t
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        while i < b.len() && b[i] > ' ' && !is_awkward(b[i]) { i += 1 }
+        if i > start { out.push(t[start..i]) }
+        if i < b.len() {
+            match b[i] {
+                ' ' => out.push("%20"),
+                '`' => out.push("%60"),
+                '\\' => out.push("%5C"),
+                '|' => out.push("%7C"),
+                '^' => out.push("%5E"),
+                '"' => out.push("%22"),
+                '<' => out.push("%3C"),
+                '>' => out.push("%3E"),
+                '{' => out.push("%7B"),
+                '}' => out.push("%7D"),
+                _ => {},
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Reads an address as a person would type it: without a scheme it means HTTPS.
+priv fn typed_url(text: str) -> http.Url fails { Trouble } {
+    let clean = clean_link(text)
+    let full = if clean.contains("://") { clean } else { "https://$clean" }
+    let any = http.Url { scheme: .Https, host: "invalid", port: 443, target: "/" }
+    http.resolve_location(any, full) catch { _ => fail Trouble { why: "that is not a web address: $text" } }
+}
+
+/// The address that `href` means on the page.
+priv fn Browser.resolve(b: Browser, href: str) -> http.Url fails { Trouble } {
+    let .Some(here) = b.at else { fail Trouble { why: "no page is open yet" } }
+    let bad = Trouble { why: "the address is not one this browser can open: $href" }
+    let base = if b.page.base.is_empty() {
+        here.clone()
+    } else {
+        http.resolve_location(here, clean_link(b.page.base)) catch { _ => here.clone() }
+    }
+    http.resolve_location(base, clean_link(href)) catch { _ => fail bad }
+}
+
+priv fn why_not(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "the site took too long to answer",
+            .Dns { .. } => "the site's name could not be found",
+            .Connect { .. } => "the site could not be reached",
+            .Tls { kind: tls, .. } => match tls {
+                .Expired => "the site's certificate has expired",
+                .UnknownCa => "the site's certificate is from an unknown authority",
+                .HostnameMismatch => "the site's certificate is for another name",
+                .BadCert => "the site's certificate is not valid",
+                _ => "the secure connection failed; the site may not offer TLS 1.3, the only version this browser speaks",
+            },
+            .PrivateAddress { .. } => INSIDE,
+            _ => "the connection broke",
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "the page is larger than ${MAX_WIRE_BYTES / 1_048_576} MB",
+            _ => "the site's answer was not valid HTTP",
+        },
+    }
+}
+
+/// Something to do in the window.
+priv enum Act {
+    Go { url: str },
+    Back,
+    Look,
+    Click { mark: u64 },
+    Fill { mark: u64, text: str, enter: bool },
+    Tap { x: i64, y: i64 },
+    Type { text: str, key: str },
+    Scroll { by: i64 },
+}
+
+priv fn Window.do_act(mut w: Window, act: Act) needs { std.sys.Clock } fails { Trouble } {
+    match act {
+        .Go { url } => w.go(url)?,
+        .Back => w.back()?,
+        .Look => {},
+        .Click { mark } => w.click(mark)?,
+        .Fill { mark, text, enter } => w.fill(mark, text, enter)?,
+        .Tap { x, y } => w.tap(x, y)?,
+        .Type { text, key } => w.type_text(text, key)?,
+        .Scroll { by } => w.scroll(by)?,
+    }
+}
+
+/// Hands the cookies on to an engine that has just started.
+priv fn Browser.give_cookies(mut b: Browser) needs { std.sys.Clock } fails { Trouble } {
+    let now = now_s()
+    let all: Vec<str> = ["cookie"]
+    for c in b.baked.values_view() { if c.until == 0 || c.until > now { all.push(c.host.clone()); all.push(c.path.clone()); all.push(if c.secure { "1" } else { "" }); all.push(c.line(now)) } }
+    b.windows[0].tell(all)?
+}
+
+/// Starts the engine, without a window yet.
+priv fn Browser.start_engine(mut b: Browser) needs { std.sys.Clock, std.sys.Process } fails { Trouble } {
+    if !b.windows.is_empty() { return }
+    b.windows.push_linear(Window.open(b.local)?)
+    b.give_cookies()?
+}
+
+/// Ends the engine and keeps its cookies.
+priv fn Browser.stop_engine(mut b: Browser) needs { std.sys.Process, std.sys.Clock } {
+    if b.windows.is_empty() { return }
+    b.hear()
+    b.drop_window()
+}
+
+/// Does `act` in the engine, then reads the page there anew. Starts the engine on the open page if it
+/// doesn't run yet.
+priv fn Browser.in_window(mut b: Browser, act: Act) needs { std.sys.Clock, std.sys.Process } fails { Trouble } {
+    if b.windows.is_empty() {
+        let .Some(here) = b.at else { fail Trouble { why: "no page is open yet" } }
+        let url = here.clone()
+        b.start_engine()?
+        b.windows[0].go(http.url_text(url))?
+    }
+    b.windows[0].do_act(act)?
+    let Seen { address, said, status, html } = b.windows[0].snapshot()?
+    b.at = try { .Some(http.parse_url(address)?) } catch { http.BadUrl { .. } => .None }
+    b.status = status
+    b.page = Page {}
+    b.page = read_page(html, true)
+    if !said.is_empty() { b.page.text = "($said)\n\n${b.page.text}" }
+}
+
+priv const INSIDE: str = "that address is on this computer or its local network; start capillary with --local to allow that"
+
+/// What comes back from the network, with where it came from after all redirects.
+priv struct Answer { url: http.Url, status: u16, kind: str, body: Vec<u8>, posted: bool }
+
+/// Fetches `url`, or sends `body` to it, and follows redirects. `from` is the host whose page asked
+/// for it.
+priv fn Browser.fetch(mut b: Browser, move url: http.Url, move body: Option<str>, from: str) -> Answer
+    needs { http.Client, std.sys.Clock } fails { Trouble }
+{
+    let start = std.sys.Clock.now()
+    for _ in 0..=MAX_REDIRECTS {
+        let spent_ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if spent_ms >= TIME_LIMIT_MS { fail Trouble { why: "the site took too long to answer" } }
+        let left = TIME_LIMIT_MS - spent_ms
+        let secure = url.scheme is http.Scheme.Https
+        let posting = body is .Some(_)
+        // A form on one site can't act on another in the agent's name.
+        let cookies = if !posting || from == url.host { b.jar.cookie_header(url.host, url.target, secure, now_s()) } else { Option<str>.None }
+        let ask = ask_for(url, body, cookies, left) catch { _ => fail Trouble { why: "the request could not be made" } }
+        let answer = http.Client.execute(ask) catch { e => fail Trouble { why: why_not(e) } }
+        for line in answer.headers.get_all("Set-Cookie") {
+            b.learn(url.host, url.target, secure, line)
+        }
+        let place = answer.header("Location") ?? ""
+        if !http.is_redirect(answer.status) || place.is_empty() {
+            let packing = answer.header("Content-Encoding") ?? ""
+            let kind = std.text.ascii_lower_str(answer.header("Content-Type") ?? "")
+            let status = answer.status
+            let http.ClientResponse { body: raw, .. } = move answer
+            let plain = if packing.is_empty() {
+                raw
+            } else {
+                http.decode_content(packing, raw, MAX_PAGE_BYTES) catch {
+                    _ => fail Trouble { why: "the page could not be unpacked, or is larger than ${MAX_PAGE_BYTES / 1_048_576} MB" },
+                }
+            }
+            return Answer { url: move url, status, kind, body: move plain, posted: posting }
+        }
+        let next = http.resolve_location(url, clean_link(place)) catch {
+            _ => fail Trouble { why: "the site redirects to an address this browser can't open: $place" },
+        }
+        // Only these two repeat what was sent; the others ask for a page instead.
+        if answer.status != 307 && answer.status != 308 { body = .None }
+        if body is .Some(_) && secure && next.scheme is http.Scheme.Http {
+            fail Trouble { why: "the site wants the form sent on without encryption" }
+        }
+        url = move next
+    }
+    fail Trouble { why: "the site redirects in circles" }
+}
+
+priv fn ask_for(url: http.Url, body: Option<str>, cookies: Option<str>, limit_ms: u64) -> http.ClientRequest
+    fails { http.InvalidHeader }
+{
+    let text = http.url_text(url)
+    let ask = if body is .Some(_) { http.ClientRequest.post(text) } else { http.ClientRequest.get(text) }
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(limit_ms, 10_000), headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(MAX_WIRE_BYTES)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Accept", "text/html,text/plain;q=0.9,*/*;q=0.5")?
+        .with_header("Accept-Language", "en,*;q=0.5")?
+        .with_header("Accept-Encoding", "gzip, zstd, deflate")?
+    if cookies is .Some(c) { ask = (move ask).with_header("Cookie", c)? }
+    if body is .Some(data) {
+        ask = (move ask).with_text_body(data).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    }
+    ask
+}
+
+/// The text of `body`. Pages that aren't UTF-8 are read as Windows-1252 if they say so or say nothing.
+priv fn decode_text(move body: Vec<u8>, kind: str) -> str {
+    let text = decode_marked(move body, kind)
+    if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text }
+}
+
+priv fn decode_marked(move body: Vec<u8>, kind: str) -> str {
+    if std.bytes.is_valid_utf8(body) { return std.bytes.Bytes.from_vec(move body).into_str_lossy() }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(body.view_of()[0..std.num.min(body.len(), 1024)]))
+    for name in ["utf-8", "utf8"] {
+        if kind.contains(name) || head.contains("charset=$name") || head.contains("charset=\"$name") {
+            return std.text.from_utf8_lossy(body)
+        }
+    }
+    std.text.from_windows_1252(body)
+}
+
+/// Reads an answer into a page.
+priv fn page_of(move body: Vec<u8>, kind: str) -> Page {
+    let size = body.len()
+    let is_html = kind.contains("html") || (kind.is_empty() && std.bytes.starts_with(std.bytes.trim_ascii_start(body), "<"))
+    if is_html { return read_page(decode_text(move body, kind)) }
+    if kind.is_empty() || kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") || kind.contains("javascript") {
+        return Page { text: decode_text(move body, kind) }
+    }
+    Page { text: "(This is not text but $kind, $size bytes.)" }
+}
+
+/// Opens `url` and shows it.
+priv fn Browser.go(mut b: Browser, move url: http.Url, move body: Option<str>, remember: bool) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    if !b.windows.is_empty() {
+        // Without a window the engine only stays for the site it was started for.
+        let stays = b.windows[0].shown || body is .Some(_) || (if b.at is .Some(here) { same_site(here.host, url.host) } else { true })
+        if stays {
+            b.in_window(.Go { url: http.url_text(url) })?
+            return b.read(0)?
+        }
+        b.stop_engine()
+    }
+    let from = if b.at is .Some(here) { here.host.clone() } else { "" }
+    let answer = b.fetch(move url, move body, from)?
+    if remember && b.at is .Some(here) {
+        if b.past.len() == MAX_HISTORY { let _ = b.past.remove(0) ?? "" }
+        b.past.push(http.url_text(here))
+    }
+    let Answer { url: at, status, kind, body: raw, posted } = move answer
+    b.at = .Some(move at)
+    b.status = status
+    // The old page goes first, so that two never take up memory together.
+    b.page = Page {}
+    b.page = page_of(move raw, kind)
+    // A page that its scripts have yet to write. If that fails, what there is has to do.
+    if b.page.has_scripts && b.page.text.len() < SCANT_BYTES && !posted { b.in_window(.Look) catch { Trouble { .. } => {} } }
+    b.read(0)?
+}
+
+/// Shows the open page from byte `from` of its text on.
+pub fn Browser.read(b: Browser, from: u64) -> str fails { Trouble } {
+    let .Some(here) = b.at else { fail Trouble { why: "no page is open yet" } }
+    let text = b.page.text
+    let n = text.len()
+    let start = text.floor_char_boundary(std.num.min(from, n))
+    let out = std.text.with_capacity(SHOWN_BYTES + 256)
+    if start == 0 {
+        if !b.page.title.is_empty() { out.push("${b.page.title}\n") }
+        out.push(http.url_text(here))
+        if b.status != 200 { out.push(" (status ${b.status})") }
+        out.push("\n\n")
+    }
+    let end = n
+    if n - start > SHOWN_BYTES {
+        end = text.floor_char_boundary(start + SHOWN_BYTES)
+        // Rather between lines than within one, if a line ends near.
+        let shown: [u8] = text[start..end]
+        if std.bytes.rfind_byte(shown, '\n') is .Some(cut) { if cut > SHOWN_BYTES / 2 { end = start + cut + 1 } }
+    }
+    out.push(text[start..end])
+    if end < n { out.push("\n\n(Bytes $start to $end of $n. To go on, read from $end.)") }
+    out
+}
+
+priv fn Browser.ref_at(b: Browser, number: u64) -> view Ref fails { Trouble } {
+    if number == 0 || number > b.page.refs.len() {
+        fail Trouble { why: "there is no [$number] on this page; its numbers go up to ${b.page.refs.len()}" }
+    }
+    b.page.refs[number - 1]
+}
+
+/// The element in the window that `number` stands for.
+priv fn Browser.mark_at(b: Browser, number: u64) -> u64 fails { Trouble } {
+    let _ = b.ref_at(number)?
+    let mark = b.page.marks[number - 1]
+    if mark == NO_MARK { fail Trouble { why: "[$number] can only be used by tapping on it" } }
+    mark
+}
+
+/// Follows a link, presses a button, or switches a check box or radio button. On a text field it does
+/// what Enter does: it sends the form.
+pub fn Browser.click(mut b: Browser, number: u64) -> str needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    if !b.windows.is_empty() {
+        let mark = b.mark_at(number)?
+        b.in_window(.Click { mark })?
+        return b.read(0)?
+    }
+    let field = match b.ref_at(number)? {
+        .Link { href } => {
+            let to = b.resolve(href)?
+            return b.go(move to, .None, true)?
+        },
+        .Control { field } => field,
+    }
+    match b.page.fields[field].kind {
+        .Check => {
+            let on = !b.page.fields[field].on
+            b.page.fields[field].on = on
+            "[$number] is ${if on { "on" } else { "off" }}"
+        },
+        .Radio => {
+            let name = b.page.fields[field].name.clone()
+            let form = b.page.fields[field].form
+            for f in mut b.page.fields { if f.kind is .Radio && f.name == name && f.form == form { f.on = false } }
+            b.page.fields[field].on = true
+            "[$number] is on"
+        },
+        .Unsupported => fail Trouble { why: "this browser can't send files" },
+        _ => b.send_form(field)?,
+    }
+}
+
+/// What the browser would send for the form, with `pressed` as the button that was used.
+pub fn form_data(page: Page, form: u64, pressed: u64) -> str {
+    let out = ""
+    for i in 0..page.fields.len() {
+        let f = page.fields[i]
+        if f.form != .Some(form) || f.name.is_empty() { continue }
+        let sent = match f.kind {
+            .Check | .Radio => f.on,
+            .Submit => i == pressed,
+            .Unsupported => false,
+            .Select => !f.options.is_empty(),
+            _ => true,
+        }
+        if !sent { continue }
+        if !out.is_empty() { out.push("&") }
+        std.enc.push_percent(mut out, f.name, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, f.value, .Component)
+    }
+    out
+}
+
+priv fn Browser.send_form(mut b: Browser, field: u64) -> str needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    let .Some(form) = b.page.fields[field].form else { fail Trouble { why: "it belongs to no form, so it does nothing without JavaScript" } }
+    let data = form_data(b.page, form, field)
+    let action = b.page.forms[form].action
+    let to = if action.trim().is_empty() {
+        let .Some(here) = b.at else { fail Trouble { why: "no page is open yet" } }
+        here.clone()
+    } else {
+        b.resolve(action)?
+    }
+    if b.page.forms[form].post { return b.go(move to, .Some(move data), true)? }
+    let target: [u8] = to.target
+    let path = to.target[0..std.bytes.find_byte(target, 0, target.len(), '?')].clone()
+    to.target = "$path?$data"
+    b.go(move to, .None, true)?
+}
+
+/// Writes `text` into a field, or picks the option with that value or those words.
+pub fn Browser.fill(mut b: Browser, number: u64, text: str) -> str fails { Trouble } {
+    let field = match b.ref_at(number)? {
+        .Link { .. } => fail Trouble { why: "[$number] is a link, not a field" },
+        .Control { field } => field,
+    }
+    let f = b.page.fields[field]
+    let value = match f.kind {
+        .Text | .Password => text.clone(),
+        .Select => {
+            let picked: Option<str> = .None
+            for (value, words) in f.options { if value == text || words.eq_ignore_ascii_case(text) { picked = .Some(value.clone()); break } }
+            let .Some(v) = picked else {
+                let all = ""
+                for (_, words) in f.options { if !all.is_empty() { all.push(", ") }; all.push(words) }
+                fail Trouble { why: "[$number] offers only: $all" }
+            }
+            v
+        },
+        .Check | .Radio => fail Trouble { why: "[$number] is switched with click" },
+        _ => fail Trouble { why: "[$number] can't be filled in" },
+    }
+    let secret = f.kind is .Password
+    b.page.fields[field].value = value
+    if secret { "[$number] is filled in" } else { "[$number] = ${b.page.fields[field].value}" }
+}
+
+/// Lists the numbers of links and where they lead, if the address contains `part`.
+pub fn Browser.links(b: Browser, part: str) -> str fails { Trouble } {
+    if b.at is .None { fail Trouble { why: "no page is open yet" } }
+    let out = ""
+    let found: u64 = 0
+    for i in 0..b.page.refs.len() {
+        if b.page.refs[i] is .Link { href } {
+            let to = try { http.url_text(b.resolve(href)?) } catch { Trouble { .. } => href.clone() }
+            if !part.is_empty() && !contains_folded(to, part) { continue }
+            found += 1
+            if found <= SHOWN_LINKS { out.push("${i + 1} $to\n") }
+        }
+    }
+    if found > SHOWN_LINKS { out.push("(and ${found - SHOWN_LINKS} more; give a part of the address to narrow it down)") }
+    if found == 0 { "no links" } else { out }
+}
+
+/// Where `needle` begins in `[from, to)` of `h`, whatever the case of ASCII letters.
+priv fn find_folded(h: [u8], from: u64, to: u64, needle: [u8]) -> Option<u64> {
+    let m = needle.len()
+    if m == 0 || to - from < m { return .None }
+    let small = std.text.ascii_lower(needle[0])
+    let big = if small >= 'a' && small <= 'z' { small - 32 } else { small }
+    let last = to - m + 1
+    let i = from
+    while i < last {
+        i = std.bytes.find_byte2(h, i, last, small, big)
+        if i == last { return .None }
+        let k: u64 = 1
+        while k < m && std.text.ascii_lower(h[i + k]) == std.text.ascii_lower(needle[k]) { k += 1 }
+        if k == m { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn contains_folded(s: str, part: str) -> bool { find_folded(s, 0, s.len(), part) is .Some(_) }
+
+/// Shows the lines of the page that contain `what`, each with its place for `read`.
+pub fn Browser.find(b: Browser, what: str) -> str fails { Trouble } {
+    if b.at is .None { fail Trouble { why: "no page is open yet" } }
+    if what.is_empty() { fail Trouble { why: "find needs a text to look for" } }
+    let text = b.page.text
+    let h: [u8] = text
+    let n = h.len()
+    let out = ""
+    let at: u64 = 0
+    let count: u64 = 0
+    while find_folded(h, at, n, what) is .Some(hit) {
+        count += 1
+        let line_end = std.bytes.find_byte(h, hit, n, '\n')
+        if count <= SHOWN_HITS {
+            let line = if std.bytes.rfind_byte(h[0..hit], '\n') is .Some(p) { p + 1 } else { 0 }
+            let from = text.floor_char_boundary(std.num.max(line, hit.saturating_sub(HIT_BYTES / 2)))
+            let to = text.floor_char_boundary(std.num.min(line_end, hit + what.len() + HIT_BYTES / 2))
+            out.push("$from: ${text[from..std.num.max(to, from)]}\n")
+        }
+        at = line_end
+    }
+    if count == 0 { return "\"$what\" is not on this page" }
+    if count > SHOWN_HITS { out.push("(and ${count - SHOWN_HITS} more lines)") }
+    out
+}
+
+pub fn Browser.back(mut b: Browser) -> str needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    if !b.windows.is_empty() {
+        let went = try { b.in_window(.Back)?; true } catch { Trouble { why } => { if why == GONE || b.past.is_empty() { fail Trouble { why } }; false } }
+        if went { return b.read(0)? }
+    }
+    let url = b.past.pop() catch { NotFound { .. } => fail Trouble { why: "there is no earlier page" } }
+    b.go(typed_url(url)?, .None, false)?
+}
+
+pub fn Browser.open(mut b: Browser, address: str) -> str needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble } {
+    b.go(typed_url(address)?, .None, true)?
+}
+
+priv fn Browser.drop_window(mut b: Browser) needs { std.sys.Process, std.sys.Clock } {
+    let w = b.windows.pop_linear() catch { NotFound { .. } => return }
+    w.close()
+}
+
+/// Shows the page to the user in a window, or closes that and ends the engine.
+priv fn Browser.set_window(mut b: Browser, open: bool) -> str
+    needs { std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    if !open {
+        if b.windows.is_empty() { return "no window is open" }
+        b.stop_engine()
+        b.page = Page {}
+        b.at = .None
+        return "The window is closed. Pages are read without one again."
+    }
+    if b.windows.is_empty() { b.start_engine()?; if b.at is .Some(here) { let url = here.clone(); b.windows[0].show(true)?; b.in_window(.Go { url: http.url_text(url) })?; return OPENED } }
+    b.windows[0].show(true)?
+    OPENED
+}
+priv const OPENED: str = "The window is open and the user can watch it. Everything happens there now."
+
+/// Something an agent asks for.
+pub struct Command {
+    pub name: str,
+    pub number: u64 = 0,
+    pub text: str = "",
+    pub enter: bool = false,
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+    pub key: str = "",
+    pub open: bool = true,
+}
+
+/// What the agent gets back: words, and for some commands a picture, as Base64 of a JPEG.
+pub struct Reply { pub text: str, pub picture: str = "" }
+
+priv fn Browser.words_for(mut b: Browser, c: Command) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    match c.name {
+        "open" => b.open(c.text)?,
+        "click" => b.click(c.number)?,
+        "fill" => {
+            if !b.windows.is_empty() {
+                let mark = b.mark_at(c.number)?
+                b.in_window(.Fill { mark, text: c.text.clone(), enter: c.enter })?
+                return b.read(0)?
+            }
+            let done = b.fill(c.number, c.text)?
+            if c.enter { b.click(c.number)? } else { done }
+        },
+        "read" => {
+            // From the start on it is the page as it is now, which scripts may have changed.
+            if c.number == 0 && !b.windows.is_empty() { b.in_window(.Look)? }
+            b.read(c.number)?
+        },
+        "find" => b.find(c.text)?,
+        "links" => b.links(c.text)?,
+        "back" => b.back()?,
+        "window" => b.set_window(c.open)?,
+        "look" => { b.in_window(.Look)?; b.place() },
+        "tap" => { b.in_window(.Tap { x: c.x, y: c.y })?; b.place() },
+        "type" => { b.in_window(.Type { text: c.text.clone(), key: c.key.clone() })?; b.place() },
+        "scroll" => { b.in_window(.Scroll { by: c.y })?; b.place() },
+        _ => fail Trouble { why: "there is no command \"${c.name}\"" },
+    }
+}
+
+/// The page's title and address, to go with a picture.
+priv fn Browser.place(b: Browser) -> str {
+    if b.at is .Some(here) { "${b.page.title}\n${http.url_text(here)}" } else { "an empty page" }
+}
+
+pub fn Browser.obey(mut b: Browser, c: Command) -> Reply
+    needs { Vault, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process } fails { Trouble }
+{
+    try {
+        let text = b.words_for(c)?
+        let shows = match c.name { "look" | "tap" | "type" | "scroll" => true, "window" => c.open, _ => false }
+        b.save()?
+        if shows { return Reply { text, picture: b.windows[0].picture()? } }
+        Reply { text }
+    } catch {
+        Trouble { why } => {
+            if why == GONE {
+                b.drop_window()
+                fail Trouble { why: "the page broke down and was closed; open it again to go on" }
+            }
+            fail Trouble { why }
+        },
+    }
+}

@@ -1,0 +1,988 @@
+/// Turns boxes into pixels. The page is painted in strips, so that no picture of it all has to exist, and
+/// photos are decoded at the size they show at, only when they come into view.
+namespace capillary
+
+/// Part of the page as pixels, `0xRRGGBB` each. Its size and `top` count pixels of the screen. What is
+/// painted on it is measured in those of the page, each of which is `scale` wide on the screen.
+pub struct Canvas { pub w: i32, pub h: i32, pub top: i32, pub pixels: Vec<u32>, pub scale: f32 = 1.0 }
+pub fn Canvas.new(w: i32, h: i32) -> Canvas { Canvas { w, h, top: 0, pixels: Vec.filled<u32>((w * h).to_u64(), 0xFFFFFF) } }
+
+/// Something with pictures: from an address, or drawn in the page.
+pub struct Asset {
+    pub url: str,
+    /// 0 is wanted, 1 on its way, 2 here, 3 not to be had.
+    pub state: u8 = 0,
+    pub bytes: Vec<u8> = [],
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub vector: bool = false,
+    /// Decoded, at the size it was last needed in, as ARGB.
+    pub pixels: Vec<u32> = [],
+    pub pw: u32 = 0,
+    pub ph: u32 = 0,
+    pub used: u64 = 0,
+}
+
+/// How much decoded pictures may take before those out of view go.
+const PICTURE_BYTES: u64 = 6000000
+
+/// Where may be painted: a rectangle, perhaps with round corners.
+@derive(Copy)
+pub struct Clip { x0: f32, y0: f32, x1: f32, y1: f32, round: bool = false, rx: f32 = 0.0, ry: f32 = 0.0, rw: f32 = 0.0, rh: f32 = 0.0, radius: f32 = 0.0 }
+
+pub fn Clip.cut(c: Clip, x: f32, y: f32, w: f32, h: f32) -> Clip { Clip { x0: std.num.max(c.x0, x), y0: std.num.max(c.y0, y), x1: std.num.min(c.x1, x + w), y1: std.num.min(c.y1, y + h), ..c } }
+priv fn Clip.times(c: Clip, k: f32) -> Clip { if k == 1.0 { return c }; Clip { x0: c.x0 * k, y0: c.y0 * k, x1: c.x1 * k, y1: c.y1 * k, round: c.round, rx: c.rx * k, ry: c.ry * k, rw: c.rw * k, rh: c.rh * k, radius: c.radius * k } }
+priv fn Clip.is_empty(c: Clip) -> bool { c.x1 <= c.x0 || c.y1 <= c.y0 }
+
+/// Lays `color` over a pixel with `cover` of 255.
+@inline
+priv fn over(under: u32, color: u32, cover: u32) -> u32 {
+    let a = (color >> 24) * cover
+    let a = (a + (a >> 8) + 1) >> 8
+    if a >= 255 { return color & 0xFFFFFF }
+    let n = 255 - a
+    let rb = (color & 0xFF00FF) * a + (under & 0xFF00FF) * n + 0x800080
+    let g = (color >> 8 & 0xFF) * a + (under >> 8 & 0xFF) * n + 0x80
+    ((rb >> 8 & 0xFF00FF) | (g & 0xFF00)) & 0xFFFFFF
+}
+
+priv fn faded(color: u32, by: f32) -> u32 { if by >= 1.0 { color } else { ((color >> 24).to_f32() * by).to_u32() << 24 | (color & 0xFFFFFF) } }
+priv fn snap(v: f32) -> i32 { std.f32.floor(std.num.clamp(v, -1000000.0, 1000000.0) + 0.5).to_i32() }
+
+/// Pixel rows and columns of a rectangle within the clip and the canvas.
+priv fn Canvas.span(c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
+    let x0 = std.num.max(std.num.max(snap(x), snap(clip.x0)), 0)
+    let x1 = std.num.min(std.num.min(snap(x + w), snap(clip.x1)), c.w)
+    let y0 = std.num.max(std.num.max(snap(y), snap(clip.y0)) - c.top, 0)
+    let y1 = std.num.min(std.num.min(snap(y + h), snap(clip.y1)) - c.top, c.h)
+    (x0, y0, x1, y1)
+}
+
+/// How far a point lies outside a rectangle with round corners; below zero it is inside.
+priv fn outside(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let dx = std.f32.abs(px - x - w / 2.0) - w / 2.0 + r
+    let dy = std.f32.abs(py - y - h / 2.0) - h / 2.0 + r
+    if dx <= 0.0 || dy <= 0.0 { return std.num.max(dx, dy) - r }
+    std.f32.sqrt(dx * dx + dy * dy) - r
+}
+
+/// What part of a pixel the clip lets through, of 255.
+priv fn Clip.lets(c: Clip, x: i32, y: i32) -> u32 {
+    if !c.round { return 255 }
+    std.num.clamp((0.5 - outside(x.to_f32() + 0.5, y.to_f32() + 0.5, c.rx, c.ry, c.rw, c.rh, c.radius)) * 255.0, 0.0, 255.0).to_u32()
+}
+
+pub fn Canvas.fill(mut c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32, color: u32) {
+    if color >> 24 == 0 { return }
+    let clip = clip.times(c.scale)
+    let (x0, y0, x1, y1) = c.span(clip, x * c.scale, y * c.scale, w * c.scale, h * c.scale)
+    if x1 <= x0 { return }
+    for py in y0..y1 {
+        let row = (py * c.w).to_u64()
+        if color >> 24 == 255 && !clip.round { for i in row + x0.to_u64()..row + x1.to_u64() { c.pixels[i] = color & 0xFFFFFF }; continue }
+        for px in x0..x1 { let i = row + px.to_u64(); c.pixels[i] = over(c.pixels[i], color, clip.lets(px, py + c.top)) }
+    }
+}
+
+/// The radius of the corner nearest to a point.
+priv fn corner(r: [f32; 4], px: f32, py: f32, mx: f32, my: f32) -> f32 { if py < my { if px < mx { r[0] } else { r[1] } } else { if px < mx { r[3] } else { r[2] } } }
+
+/// A rectangle with round corners, or with `hole` only its rim, `hole` wide on each side.
+pub fn Canvas.fill_round(mut c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32, r: [f32; 4], color: u32, hole: Option<[f32; 4]>) {
+    if color >> 24 == 0 || w <= 0.0 || h <= 0.0 { return }
+    if c.scale != 1.0 {
+        let k = c.scale
+        let rim: Option<[f32; 4]> = if hole is .Some(b) { .Some([b[0] * k, b[1] * k, b[2] * k, b[3] * k]) } else { .None }
+        c.scale = 1.0
+        c.fill_round(clip.times(k), x * k, y * k, w * k, h * k, [r[0] * k, r[1] * k, r[2] * k, r[3] * k], color, rim)
+        c.scale = k
+        return
+    }
+    let (x0, y0, x1, y1) = c.span(clip, x - 0.5, y - 0.5, w + 1.0, h + 1.0)
+    let (mx, my) = (x + w / 2.0, y + h / 2.0)
+    let most = std.num.max(std.num.max(r[0], r[1]), std.num.max(r[2], r[3]))
+    for py in y0..y1 {
+        let fy = (py + c.top).to_f32() + 0.5
+        // Away from the corners the whole middle is covered.
+        let middle = fy > y + most + 1.0 && fy < y + h - most - 1.0
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5
+            let cover = if hole is .None && middle && fx > x + 1.0 && fx < x + w - 1.0 { 255u32 } else {
+                let radius = corner(r, fx, fy, mx, my)
+                let part = std.num.clamp(0.5 - outside(fx, fy, x, y, w, h, radius), 0.0, 1.0)
+                if hole is .Some(b) {
+                    if part > 0.0 {
+                        let inner = std.num.max(radius - std.num.max(std.num.max(b[0], b[1]), std.num.max(b[2], b[3])), 0.0)
+                        part -= std.num.clamp(0.5 - outside(fx, fy, x + b[3], y + b[0], w - b[1] - b[3], h - b[0] - b[2], inner), 0.0, 1.0)
+                    }
+                }
+                (std.num.max(part, 0.0) * 255.0).to_u32()
+            }
+            if cover == 0 { continue }
+            let i = (py * c.w + px).to_u64()
+            c.pixels[i] = over(c.pixels[i], color, cover * clip.lets(px, py + c.top) / 255)
+        }
+    }
+}
+
+priv fn Canvas.shadow(mut c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32, r: f32, s: Shadow, fade: f32) {
+    let (sx, sy, sw, sh) = (x + s.x - s.spread, y + s.y - s.spread, w + s.spread * 2.0, h + s.spread * 2.0)
+    let soft = std.num.max(s.blur, 1.0)
+    let (x0, y0, x1, y1) = c.span(clip, sx - soft, sy - soft, sw + soft * 2.0, sh + soft * 2.0)
+    let color = faded(s.color, fade)
+    for py in y0..y1 {
+        let fy = (py + c.top).to_f32() + 0.5
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5
+            // Under the box itself it isn't seen.
+            if outside(fx, fy, x, y, w, h, r) < -0.5 { continue }
+            let t = std.num.clamp(0.5 - outside(fx, fy, sx, sy, sw, sh, std.num.min(r + soft / 2.0, std.num.min(sw, sh) / 2.0)) / (soft * 1.6), 0.0, 1.0)
+            let cover = (t * t * (3.0 - 2.0 * t) * 255.0).to_u32()
+            if cover == 0 { continue }
+            let i = (py * c.w + px).to_u64()
+            c.pixels[i] = over(c.pixels[i], color, cover * clip.lets(px, py + c.top) / 255)
+        }
+    }
+}
+
+priv fn Canvas.gradient(mut c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32, r: f32, g: Paint, fade: f32) {
+    let table: Vec<u32> = Vec.with_capacity<u32>(256)
+    let k: u64 = 0
+    let last = g.stops.len() - 1
+    for i in 0..256 {
+        let t = i.to_f32() / 255.0
+        while k < last && g.stops[k + 1].0 <= t { k += 1 }
+        let color = if t <= g.stops[0].0 { g.stops[0].1 } else if k == last { g.stops[last].1 } else { mix(g.stops[k].1, g.stops[k + 1].1, (t - g.stops[k].0) / std.num.max(g.stops[k + 1].0 - g.stops[k].0, 0.0001)) }
+        table.push(faded(color, fade))
+    }
+    let turn = (g.angle * 0.0174533).to_f64()
+    let (dx, dy) = (std.f64.sin(turn).to_f32(), 0.0 - std.f64.cos(turn).to_f32())
+    let long = std.num.max(std.f32.abs(w * dx) + std.f32.abs(h * dy), 0.001)
+    let (x0, y0, x1, y1) = c.span(clip, x, y, w, h)
+    for py in y0..y1 {
+        let fy = (py + c.top).to_f32() + 0.5 - y - h / 2.0
+        for px in x0..x1 {
+            let fx = px.to_f32() + 0.5 - x - w / 2.0
+            let t = if g.radial { let (u, v) = (fx / w, fy / h); std.f32.sqrt(u * u + v * v) * 1.41421 } else { (fx * dx + fy * dy) / long + 0.5 }
+            let cover = clip.lets(px, py + c.top)
+            if r > 0.0 { cover = (cover.to_f32() * std.num.clamp(0.5 - outside(fx, fy, 0.0 - w / 2.0, 0.0 - h / 2.0, w, h, r), 0.0, 1.0)).to_u32() }
+            let i = (py * c.w + px).to_u64()
+            c.pixels[i] = over(c.pixels[i], table[(std.num.clamp(t, 0.0, 1.0) * 255.0).to_u64()], cover)
+        }
+    }
+}
+
+/// The colour of a picture between its pixels, so that it neither jumps nor shows steps.
+priv fn between(p: [u32], w: u32, h: u32, u: f32, v: f32) -> u32 {
+    let (u, v) = (std.num.clamp(u - 0.5, 0.0, w.to_f32() - 1.0), std.num.clamp(v - 0.5, 0.0, h.to_f32() - 1.0))
+    let (x, y) = (u.to_u32(), v.to_u32())
+    let (fx, fy) = (((u - x.to_f32()) * 256.0).to_u32(), ((v - y.to_f32()) * 256.0).to_u32())
+    let (a, b) = ((y * w).to_u64(), (std.num.min(y + 1, h - 1) * w).to_u64())
+    let (l, r) = (x.to_u64(), std.num.min(x + 1, w - 1).to_u64())
+    let four: [u32; 4] = [p[a + l], p[a + r], p[b + l], p[b + r]]
+    let share: [u32; 4] = [(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy]
+    if four[0] & four[1] & four[2] & four[3] >= 0xFF000000 {
+        let (red, green, blue): (u32, u32, u32) = (0, 0, 0)
+        for i in 0..4u64 { red += (four[i] >> 16 & 255) * share[i]; green += (four[i] >> 8 & 255) * share[i]; blue += (four[i] & 255) * share[i] }
+        return 0xFF000000 | (red + 32768 >> 16) << 16 | (green + 32768 >> 16) << 8 | (blue + 32768 >> 16)
+    }
+    // What can't be seen has no say in the colour.
+    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 { let s = (four[i] >> 24).to_f32() * share[i].to_f32() / 65536.0; sums[3] += s; for k in 0..3u32 { sums[k.to_u64()] += (four[i] >> (k * 8) & 255).to_f32() * s } }
+    if sums[3] < 0.5 { return 0 }
+    (sums[3] + 0.5).to_u32() << 24 | (sums[2] / sums[3] + 0.5).to_u32() << 16 | (sums[1] / sums[3] + 0.5).to_u32() << 8 | (sums[0] / sums[3] + 0.5).to_u32()
+}
+
+/// Paints `picture`, which stands for the rectangle `x, y, w, h`, where the clip lets it.
+priv fn Canvas.picture(mut c: Canvas, clip: Clip, x: f32, y: f32, w: f32, h: f32, pixels: [u32], pw: u32, ph: u32, fade: f32, r: f32, bx: f32, by: f32, bw: f32, bh: f32) {
+    if pw == 0 || ph == 0 || w <= 0.0 || h <= 0.0 { return }
+    if c.scale != 1.0 {
+        let k = c.scale
+        c.scale = 1.0
+        c.picture(clip.times(k), x * k, y * k, w * k, h * k, pixels, pw, ph, fade, r * k, bx * k, by * k, bw * k, bh * k)
+        c.scale = k
+        return
+    }
+    let (x0, y0, x1, y1) = c.span(clip, x, y, w, h)
+    let (fx, fy) = (pw.to_f32() / w, ph.to_f32() / h)
+    let fading = (fade * 255.0).to_u32()
+    let same = snap(w) == pw.to_i32() && snap(h) == ph.to_i32()
+    for py in y0..y1 {
+        let fine = ((py + c.top).to_f32() + 0.5 - y) * fy
+        let v = if same { py + c.top - snap(y) } else { 0i32 }
+        let row = std.num.clamp(v, 0, ph.to_i32() - 1).to_u64() * pw.to_u64()
+        for px in x0..x1 {
+            let color = if same { pixels[row + std.num.clamp(px - snap(x), 0, pw.to_i32() - 1).to_u64()] } else { between(pixels, pw, ph, (px.to_f32() + 0.5 - x) * fx, fine) }
+            if color >> 24 == 0 { continue }
+            let cover = clip.lets(px, py + c.top) * fading / 255
+            if r > 0.0 { cover = (cover.to_f32() * std.num.clamp(0.5 - outside(px.to_f32() + 0.5, (py + c.top).to_f32() + 0.5, bx, by, bw, bh, r), 0.0, 1.0)).to_u32() }
+            let i = (py * c.w + px).to_u64()
+            c.pixels[i] = over(c.pixels[i], color, cover)
+        }
+    }
+}
+
+// ---- letters ----
+
+/// How wide a part of a text is when it is painted.
+pub fn span_width(mut f: Fonts, st: Style, text: str, from: u64, to: u64) -> f32 needs { std.sys.Fs } {
+    let slot = slot_of(st.face, st.bold, st.italic)
+    let b: [u8] = text
+    let wide: f32 = 0.0
+    let i = from
+    // Whether the letter begins a word matters only for those that are made large then.
+    let first = from == 0 || b[from - 1] <= 32
+    while i < to && i < b.len() {
+        let (raw, n) = char_at(b, i)
+        i += n
+        if raw == '\t' { wide += f.advance(slot, 32) * st.size * 8.0; continue }
+        wide += f.advance(slot, cased(raw, st.casing, first)) * st.size + st.spacing
+        first = raw <= 32 || raw == '-'
+    }
+    wide
+}
+
+/// Paints letters `from` to `to` of `t`, whose line is at `y`. Returns where they end.
+priv fn draw_text(mut f: Fonts, mut c: Canvas, clip: Clip, t: [u8], from: u64, to: u64, x: f32, y: f32, st: Style, color: u32, mut emoji: Map<u64, Vec<u32>>) -> f32 needs { std.sys.Fs } {
+    let slot = slot_of(st.face, st.bold, st.italic)
+    let i = from
+    let k = c.scale
+    let size = st.size * k
+    let clip = clip.times(k)
+    let pen = x * k
+    let line = snap(y * k) - c.top
+    let low = std.num.max(snap(clip.y0) - c.top, 0)
+    let high = std.num.min(snap(clip.y1) - c.top, c.h)
+    let (left, right) = (std.num.max(snap(clip.x0), 0), std.num.min(snap(clip.x1), c.w))
+    let first = true
+    while i < to && i < t.len() {
+        let (raw, n) = char_at(t, i)
+        i += n
+        if raw == '\t' { pen += f.advance(slot, 32) * size * 8.0; continue }
+        let ch = cased(raw, st.casing, first)
+        first = raw <= 32 || raw == '-'
+        let wide = f.advance(slot, ch) * size + st.spacing * k
+        if ch > 32 && !is_joiner(ch) && pen < right.to_f32() && pen + wide * 2.0 + size > left.to_f32() {
+            let g = f.find(slot, ch)
+            let (gs, glyph) = ((g >> 24).to_u8(), g & 0xFFFFFF)
+            if gs == EMOJI { c.scale = 1.0; draw_emoji(mut f, mut c, clip, glyph, pen, y * k, size, mut emoji); c.scale = k } else if glyph != 0 || ch < 0xE000 || ch > 0xF8FF {
+                let base = std.f32.floor(pen)
+                let phase = ((pen - base) * 4.0).to_u32() & 3
+                if f.picture(gs, glyph, size, phase) is .Some(p) {
+                    let gx = base.to_i32() + p.left
+                    let gy = line + p.top
+                    for row in std.num.max(low - gy, 0)..std.num.min(high - gy, p.h.to_i32()) {
+                        let from_row = p.at + (row * p.w.to_i32()).to_u64()
+                        let to_row = (gy + row) * c.w
+                        for col in std.num.max(left - gx, 0)..std.num.min(right - gx, p.w.to_i32()) {
+                            let cover = f.pixels[from_row + col.to_u64()].to_u32()
+                            if cover == 0 { continue }
+                            let at = (to_row + gx + col).to_u64()
+                            if clip.round { cover = cover * clip.lets(gx + col, gy + row + c.top) / 255 }
+                            c.pixels[at] = over(c.pixels[at], color, cover)
+                        }
+                    }
+                }
+            }
+        }
+        pen += wide
+    }
+    pen / k
+}
+
+priv fn draw_emoji(mut f: Fonts, mut c: Canvas, clip: Clip, glyph: u32, x: f32, y: f32, size: f32, mut seen: Map<u64, Vec<u32>>) {
+    let side = std.num.clamp(snap(size * 1.2), 4, 300).to_u32()
+    let key = glyph.to_u64() << 16 | side.to_u64()
+    if !seen.contains(key) {
+        let made: Vec<u32> = []
+        try {
+            let png = f.emoji(glyph)
+            if !png.is_empty() { made = to_argb(image.resample(image.decode(png, image.Caps { max_pixels: 1_000_000 })?, side, side, .Bilinear)?.pixels) }
+        } catch { _ => {} }
+        if seen.len() > 60 { seen = Map.new<u64, Vec<u32>>() }
+        seen.insert(key, made)
+    }
+    if seen.get_view(key) is .Some(p) { if !p.is_empty() { c.picture(clip, x, y - size, side.to_f32(), side.to_f32(), p.view_of(), side, side, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0) } }
+}
+
+priv fn to_argb(p: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(p.len() / 4)
+    let i: u64 = 0
+    while i + 4 <= p.len() { out.push(p[i + 3].to_u32() << 24 | p[i].to_u32() << 16 | p[i + 1].to_u32() << 8 | p[i + 2].to_u32()); i += 4 }
+    out
+}
+
+// ---- pictures ----
+
+/// The number of the picture at an address, new or known, plus one.
+pub fn Site.asset(mut p: Site, url: str) -> u32 {
+    if p.asset_ids.lookup(url) is .Some(i) { return i }
+    p.assets.push(Asset { url: url.clone() })
+    let i = p.assets.len().to_u32()
+    p.asset_ids.insert(url.clone(), i)
+    i
+}
+
+/// Takes in the file of a picture, and finds out how large it is.
+pub fn Site.take_picture(mut p: Site, i: u32, move bytes: Vec<u8>) -> bool {
+    let at = i.to_u64() - 1
+    p.assets[at].state = 3
+    let start = std.bytes.trim_ascii(bytes.view_of()[0..std.num.min(bytes.len(), 400)])
+    if std.bytes.starts_with(start, "<") || std.bytes.starts_with(start, "\u{FEFF}<") {
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        let d = Dom.new()
+        d.read_html(ROOT, text, false)
+        let n = d.find(ROOT, "svg")
+        if n == 0 { return false }
+        let (w, h) = svg_size(d, n)
+        p.assets[at].w = w
+        p.assets[at].h = h
+        p.assets[at].vector = true
+    } else {
+        let head = image.inspect(bytes.view_of(), image.Caps {}) catch { _ => return false }
+        if head.w.to_u64() * head.h.to_u64() > 60_000_000 { return false }
+        p.assets[at].w = head.w.to_f32()
+        p.assets[at].h = head.h.to_f32()
+    }
+    p.assets[at].bytes = move bytes
+    p.assets[at].state = 2
+    true
+}
+
+pub fn svg_size(d: Dom, n: u32) -> (f32, f32) {
+    let (w, h) = (number_attr(d, n, "width"), number_attr(d, n, "height"))
+    let box = split_outside(d.attr_text(n, "viewBox").replace(",", " "), ' ')
+    let (bw, bh) = if box.len() == 4 { (or_zero(number_and_unit(box[2]).0), or_zero(number_and_unit(box[3]).0)) } else { (0.0f32, 0.0f32) }
+    if w == w && h == h { return (w, h) }
+    if bw > 0.0 && bh > 0.0 { return if w == w { (w, w * bh / bw) } else if h == h { (h * bw / bh, h) } else { (bw, bh) } }
+    (if w == w { w } else { 300.0 }, if h == h { h } else { 150.0 })
+}
+
+/// Has the picture ready at about the size `w` by `h` on the page.
+priv fn Site.develop(mut p: Site, i: u32, w: f32, h: f32) -> bool {
+    let (w, h) = (w * p.scale, h * p.scale)
+    let at = i.to_u64() - 1
+    if p.assets[at].state != 2 { return false }
+    p.assets[at].used = p.paints
+    let (nw, nh) = (std.num.max(p.assets[at].w, 1.0), std.num.max(p.assets[at].h, 1.0))
+    let vector = p.assets[at].vector
+    // Never larger than the file itself.
+    let tw = std.num.clamp(snap(if vector { w } else { std.num.min(w, nw) }), 1, 4000).to_u32()
+    let th = std.num.clamp(snap(if vector { h } else { std.num.min(h, nh) }), 1, 4000).to_u32()
+    let (pw, ph) = (p.assets[at].pw, p.assets[at].ph)
+    if pw == tw && ph == th { return true }
+    if pw > 0 && !vector && pw >= tw && ph >= th && pw <= tw + tw / 2 { return true }
+    try {
+        if vector {
+            let s = svg.render(p.assets[at].bytes, tw.to_u64(), th.to_u64())?
+            p.assets[at].pixels = to_argb(s.pixels)
+        } else {
+            let b = p.assets[at].bytes.view_of()
+            let full = if b.len() > 2 && b[0] == 0xFF && b[1] == 0xD8 {
+                // A photo can be read at half, a quarter or an eighth of its size right away.
+                let scale: u32 = 1
+                while scale < 8 && nw / (scale * 2).to_f32() >= tw.to_f32() && nh / (scale * 2).to_f32() >= th.to_f32() { scale *= 2 }
+                image.jpeg_decode(b, image.Caps {}, 8 / scale)?
+            } else { image.decode(b, image.Caps {})? }
+            p.assets[at].pixels = to_argb(if full.w == tw && full.h == th { full.pixels } else { image.resample(full, tw, th, .Bicubic)?.pixels })
+        }
+        p.assets[at].pw = tw
+        p.assets[at].ph = th
+        true
+    } catch { _ => { p.assets[at].state = 3; false } }
+}
+
+/// Goes up when a picture has come in.
+pub fn Site.paints_wanted(p: Site) -> u64 { let sum: u64 = 0; for a in p.assets { if a.state >= 2 { sum += 1 } }; sum }
+
+/// Drops decoded pictures that are not in view if they take too much.
+pub fn Site.forget_pictures(mut p: Site) {
+    let sum: u64 = 0
+    for a in p.assets { sum += a.pixels.len() * 4 }
+    for i in 0..p.assets.len() {
+        if sum < PICTURE_BYTES { return }
+        if p.assets[i].used + 1 < p.paints && !p.assets[i].pixels.is_empty() {
+            sum -= p.assets[i].pixels.len() * 4
+            p.assets[i].pixels = []
+            p.assets[i].pw = 0
+            p.assets[i].ph = 0
+        }
+    }
+}
+
+priv fn hex_color(c: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = "#"
+    for k in 0..6u32 { out.push_byte(digits[(c >> (20 - k * 4) & 15).to_u64()]) }
+    out
+}
+
+/// An `<svg>` in the page as a file of its own, with the colours that the page gives it.
+priv fn Site.svg_file(p: Site, n: u32, w: f32, h: f32) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"${snap(w)}\" height=\"${snap(h)}\"")
+    for a in p.dom.nodes[n.to_u64()].attrs { if a.name != "width" && a.name != "height" && a.name != "xmlns" && a.name != "style" && a.name != "class" && a.name != "xmlns:xlink" { push_attr(mut out, a.name, a.value) } }
+    let st = p.styles.list[p.styles.of[n.to_u64()].to_u64()]
+    if st.fill != CURRENT { out.push_str(if st.fill == 0 { " style=\"fill:none\"" } else { " style=\"fill:${hex_color(st.fill)}\"" }) }
+    out.push_str(">")
+    let used: Vec<str> = []
+    let c = p.dom.nodes[n.to_u64()].first
+    while c != 0 { p.push_svg(c, st.fill, mut out, mut used, 0); c = p.dom.nodes[c.to_u64()].next }
+    // What `<use>` points to may stand elsewhere in the page.
+    let i: u64 = 0
+    while i < used.len() && i < 20 {
+        let id = used[i].clone()
+        i += 1
+        for m in 1..p.dom.nodes.len() {
+            if p.dom.nodes[m].kind == ELEMENT && !p.dom.nodes[m].attrs.is_empty() && !p.dom.is_in(m.to_u32(), n) && p.dom.attr_text(m.to_u32(), "id") == id {
+                out.push_str("<defs>")
+                p.push_svg(m.to_u32(), st.fill, mut out, mut used, 0)
+                out.push_str("</defs>")
+                break
+            }
+        }
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of()).replace("currentColor", hex_color(st.color)).replace("currentcolor", hex_color(st.color))
+}
+
+priv fn push_attr(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"")
+    out.push_str(value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;"))
+    out.push_byte('"')
+}
+
+priv fn Site.push_svg(p: Site, n: u32, fill: u32, mut out: std.bytes.Bytes, mut used: Vec<str>, depth: u64) {
+    let node = p.dom.nodes[n.to_u64()]
+    if node.kind == TEXT { out.push_str(node.text.replace("&", "&amp;").replace("<", "&lt;")); return }
+    if node.kind != ELEMENT || depth > 40 || node.text == "script" { return }
+    let st = p.styles.list[p.styles.of[n.to_u64()].to_u64()]
+    if st.display == .None && p.styles.of[n.to_u64()] != 0 && node.text != "symbol" { return }
+    out.push_byte('<')
+    out.push_str(node.text)
+    let own = fill
+    let style = ""
+    for a in node.attrs {
+        if a.name == "style" { style = a.value.clone(); continue }
+        if a.name == "class" { continue }
+        if (a.name == "href" || a.name == "xlink:href") && a.value.starts_with("#") && a.value.len() > 1 {
+            let id = a.value[1..a.value.len()].clone()
+            if !used.contains(id) { used.push(id) }
+            push_attr(mut out, "xlink:href", a.value)
+            continue
+        }
+        push_attr(mut out, a.name, a.value)
+    }
+    if p.styles.of[n.to_u64()] != 0 && st.fill != fill && st.fill != CURRENT { own = st.fill; style = "${if st.fill == 0 { "fill:none" } else { "fill:${hex_color(st.fill)}" }};$style" }
+    if !style.is_empty() { push_attr(mut out, "style", style) }
+    out.push_byte('>')
+    let c = node.first
+    while c != 0 { p.push_svg(c, own, mut out, mut used, depth + 1); c = p.dom.nodes[c.to_u64()].next }
+    out.push_str("</")
+    out.push_str(node.text)
+    out.push_byte('>')
+}
+
+// ---- the page ----
+
+/// Paints what of the page lies on the canvas.
+pub fn Site.paint(mut p: Site, mut c: Canvas) needs { std.sys.Fs } {
+    if p.boxes.len() < 2 { return }
+    // The colour of the page itself fills the window.
+    let back: u32 = 0xFFFFFFFF
+    for n in 1..std.num.min(p.boxes.len(), 6) {
+        let k = p.boxes[n]
+        if k.made != 0 || k.inside == .Text { continue }
+        let name = p.dom.nodes[k.node.to_u64()].text
+        if (name == "html" || name == "body") && p.style_of(n.to_u32()).back >> 24 != 0 { back = p.style_of(n.to_u32()).back; break }
+    }
+    let base = over(0xFFFFFF, back, 255)
+    for i in 0..c.pixels.len() { c.pixels[i] = base }
+    c.scale = p.scale
+    let clip = Clip { x0: 0.0, y0: c.top.to_f32() / c.scale, x1: c.w.to_f32() / c.scale, y1: (c.top + c.h).to_f32() / c.scale }
+    let emoji = Map.new<u64, Vec<u32>>()
+    p.paint_group(1, mut c, clip, 1.0, mut emoji)
+}
+
+/// Whether a box is painted apart from what is around it.
+priv fn is_layer(k: Box, st: Style) -> bool { k.inside != .Text && ((st.position != .Static && (k.inside != .Inline || st.has_z)) || st.opacity < 1.0 || (st.has_z && st.z != 0)) }
+/// Whether what it holds is sorted within it.
+priv fn is_group(st: Style) -> bool { st.has_z || st.opacity < 1.0 || st.position == .Fixed || st.position == .Sticky || st.shift_x != (Len.Px { v: 0.0 }) || st.shift_y != (Len.Px { v: 0.0 }) }
+
+@derive(Copy)
+priv struct Layer { of: u32, z: i32, clip: Clip }
+
+/// Finds the layers below `b`, with the clip that holds for each.
+priv fn Site.find_layers(p: Site, b: u32, clip: Clip, placed: Clip, mut out: Vec<Layer>) {
+    let c = p.boxes[b.to_u64()].first
+    while c != 0 {
+        let k = p.boxes[c.to_u64()]
+        let st = p.style_of(c)
+        // What is placed apart is only cut by boxes that it is placed in.
+        let mine = if st.position == .Fixed { Clip { x0: 0.0, y0: clip.y0, x1: p.width, y1: clip.y1 } } else if st.position == .Absolute { placed } else { clip }
+        if st.position == .Fixed { mine.y0 = p.scroll; mine.y1 = p.scroll + p.height }
+        let layer = is_layer(k, st)
+        if layer { out.push(Layer { of: c, z: if st.has_z { st.z } else { 0 }, clip: mine }) }
+        if k.first != 0 && !(layer && is_group(st)) {
+            let inner = p.clip_inside(c, mine)
+            if !inner.is_empty() || k.h == 0.0 { p.find_layers(c, inner, if st.position != .Static { inner } else { placed }, mut out) }
+        }
+        c = k.next
+    }
+}
+
+/// The clip for what a box holds.
+priv fn Site.clip_inside(p: Site, b: u32, clip: Clip) -> Clip {
+    let k = p.boxes[b.to_u64()]
+    let st = p.style_of(b)
+    if k.inside == .Text || k.inside == .Inline || (st.flow_x == .Visible && st.flow_y == .Visible) || b == 1 || p.dom.is(k.node, "body") || p.dom.is(k.node, "html") { return clip }
+    let e = p.edges(b, k.around)
+    let (x, y, w, h) = (k.ax + e.border[3], k.ay + e.border[0], k.w - e.border[1] - e.border[3], k.h - e.border[0] - e.border[2])
+    let out = clip.cut(if st.flow_x == .Visible { -100000.0 } else { x }, if st.flow_y == .Visible { -100000.0 } else { y }, if st.flow_x == .Visible { 200000.0 } else { w }, if st.flow_y == .Visible { 100000000.0 } else { h })
+    let r = or_zero(p.styles.px(st.radius[0], k.w))
+    if r > 0.0 { out.round = true; out.rx = x; out.ry = y; out.rw = w; out.rh = h; out.radius = std.num.min(r, std.num.min(w, h) / 2.0) }
+    out
+}
+
+priv fn Site.paint_group(mut p: Site, b: u32, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let layers: Vec<Layer> = []
+    let inner = p.clip_inside(b, clip)
+    p.find_layers(b, inner, inner, mut layers)
+    if layers.len() > 1 { layers.sort_by({ (a: Layer, z: Layer) -> Ordering => if a.z == z.z { a.of.cmp(z.of) } else { a.z.cmp(z.z) } }) }
+    p.paint_itself(b, mut c, clip, fade, mut emoji)
+    for l in layers { if l.z < 0 { p.paint_layer(l, mut c, fade, mut emoji) } }
+    p.paint_inside(b, mut c, inner, fade, mut emoji)
+    for l in layers { if l.z >= 0 { p.paint_layer(l, mut c, fade, mut emoji) } }
+}
+
+priv fn Site.paint_layer(mut p: Site, l: Layer, mut c: Canvas, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let clip = l.clip.cut(0.0, c.top.to_f32() / c.scale, c.w.to_f32() / c.scale, c.h.to_f32() / c.scale)
+    if clip.is_empty() { return }
+    let st = p.style_of(l.of)
+    let own = fade * st.opacity
+    if own < 0.004 { return }
+    if is_group(st) { p.paint_group(l.of, mut c, clip, own, mut emoji) } else {
+        p.paint_itself(l.of, mut c, clip, own, mut emoji)
+        let inner = p.clip_inside(l.of, clip)
+        p.paint_inside(l.of, mut c, inner, own, mut emoji)
+    }
+}
+
+/// Paints the lines and boxes in `b`, without layers.
+priv fn Site.paint_inside(mut p: Site, b: u32, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    if clip.is_empty() { return }
+    let k = p.boxes[b.to_u64()]
+    // Lines are in order from top to bottom, so skip to the first that shows.
+    let (low, high) = (k.pieces.to_u64(), std.num.max(k.pieces_end, k.pieces).to_u64())
+    if high - low > 200 && b != 1 {
+        let end = high
+        while low < high { let mid = (low + high) / 2; if k.ay + p.pieces[mid].y + 200.0 < clip.y0 { low = mid + 1 } else { high = mid } }
+        high = end
+    }
+    for i in low..high {
+        let q = p.pieces[i]
+        if k.ay + q.y > clip.y1 + 200.0 { break }
+        p.paint_piece(q, mut c, clip, fade, mut emoji)
+    }
+    let a = k.first
+    while a != 0 {
+        let j = p.boxes[a.to_u64()]
+        if j.inside != .Text && !is_layer(j, p.style_of(a)) {
+            p.paint_itself(a, mut c, clip, fade, mut emoji)
+            if j.first != 0 { let inner = p.clip_inside(a, clip); p.paint_inside(a, mut c, inner, fade, mut emoji) }
+        }
+        a = j.next
+    }
+}
+
+/// Paints a piece of a line: letters, or the background of an inline element.
+priv fn Site.paint_piece(mut p: Site, q: Piece, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let k = p.boxes[q.of.to_u64()]
+    let st = p.styles.list[k.style.to_u64()]
+    if !st.visible { return }
+    let (x, y) = (k.ax + q.x, k.ay + q.y)
+    if k.inside == .Inline {
+        let e = p.edges(q.of, k.around)
+        if st.back >> 24 == 0 && st.paint == 0 && e.border[0] + e.border[2] + e.border[1] + e.border[3] == 0.0 { return }
+        // The height of its letters, with padding and borders around.
+        let (a, d) = p.fonts.heights(slot_of(st.face, st.bold, st.italic))
+        p.paint_frame(st, x, y - a * st.size - e.padding[0] - e.border[0], q.w, (a + d) * st.size + e.along(), e, mut c, clip, fade)
+        return
+    }
+    if y > clip.y1 || y + q.h < clip.y0 || st.color >> 24 == 0 { return }
+    let color = faded(st.color, fade)
+    let (up, _) = p.fonts.heights(slot_of(st.face, st.bold, st.italic))
+    let line = y + up * st.size
+    if k.made == 0 && !p.marks.is_empty() && p.marks.contains(k.node) {
+        let marks = p.marks.lookup(k.node) ?? []
+        for (from, to, tint) in marks {
+            let (a, z) = (std.num.max(from, q.from), std.num.min(to, q.to))
+            if a >= z { continue }
+            let text = p.dom.nodes[k.node.to_u64()].text.clone()
+            let before = span_width(mut p.fonts, st, text, q.from.to_u64(), a.to_u64())
+            c.fill(clip, x + before, y, span_width(mut p.fonts, st, text, a.to_u64(), z.to_u64()), q.h, tint)
+        }
+    }
+    let end = if k.made == 0 { draw_text(mut p.fonts, mut c, clip, p.dom.nodes[k.node.to_u64()].text, q.from.to_u64(), q.to.to_u64(), x, line, st, color, mut emoji) } else {
+        let text = p.text_of_box(q.of)
+        draw_text(mut p.fonts, mut c, clip, text, q.from.to_u64(), q.to.to_u64(), x, line, st, color, mut emoji)
+    }
+    if q.dots { let _ = draw_text(mut p.fonts, mut c, clip, "\u{2026}", 0, 3, end, line, st, color, mut emoji) }
+    let thick = std.num.max(std.f32.round(st.size / 16.0), 1.0)
+    if st.underline { c.fill(clip, x, std.f32.round(line) + thick, q.w, thick, color) }
+    if st.strike { c.fill(clip, x, std.f32.round(line - st.size * 0.28), q.w, thick, color) }
+}
+
+/// Background, borders and shadow.
+priv fn Site.paint_frame(mut p: Site, st: Style, x: f32, y: f32, w: f32, h: f32, e: Edges, mut c: Canvas, clip: Clip, fade: f32) {
+    let most = std.num.min(w, h) / 2.0
+    let r: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4u64 { r[k] = std.num.clamp(or_zero(p.styles.px(st.radius[k], std.num.min(w, h))), 0.0, std.num.max(most, 0.0)) }
+    let round = r[0] + r[1] + r[2] + r[3] > 0.0
+    if st.mask != 0 {
+        let url = p.styles.paints[st.mask.to_u64() - 1].url.clone()
+        if !url.is_empty() {
+            if st.back >> 24 == 0 && st.back != CURRENT { return }
+            let i = p.asset_ids.lookup(url) ?? 0
+            if i == 0 { return }
+            let at = i.to_u64() - 1
+            if p.assets[at].state != 2 || y > clip.y1 || y + h < clip.y0 { return }
+            let (nw, nh) = (std.num.max(p.assets[at].w, 1.0), std.num.max(p.assets[at].h, 1.0))
+            let scale = std.num.min(w / nw, h / nh)
+            let (iw, ih) = (nw * scale, nh * scale)
+            if iw < 0.5 || ih < 0.5 || !p.develop(i, iw, ih) { return }
+            let color = faded(if st.back == CURRENT { st.color } else { st.back }, fade)
+            let tinted: Vec<u32> = Vec.with_capacity<u32>(p.assets[at].pixels.len())
+            for v in p.assets[at].pixels { tinted.push((v >> 24) * (color >> 24) / 255 << 24 | (color & 0xFFFFFF)) }
+            c.picture(clip, x + (w - iw) / 2.0, y + (h - ih) / 2.0, iw, ih, tinted.view_of(), p.assets[at].pw, p.assets[at].ph, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            return
+        }
+    }
+    // From here in pixels of the screen, with straight edges on whole ones, so that nothing blurs.
+    let k = c.scale
+    let (page_clip, px, py, pw, ph, pe) = (clip, x, y, w, h, e)
+    let clip = clip.times(k)
+    let (x, y) = (snap(px * k).to_f32(), snap(py * k).to_f32())
+    let (w, h) = (std.num.max(snap((px + pw) * k).to_f32() - x, 1.0), std.num.max(snap((py + ph) * k).to_f32() - y, 1.0))
+    let e = Edges { margin: e.margin, border: e.border, padding: e.padding }
+    for i in 0..4u64 { r[i] *= k; if e.border[i] > 0.0 { e.border[i] = std.num.max(std.f32.floor(e.border[i] * k + 0.01), 1.0) } }
+    let st = st
+    st.shadow = Shadow { x: st.shadow.x * k, y: st.shadow.y * k, blur: st.shadow.blur * k, spread: st.shadow.spread * k, ..st.shadow }
+    c.scale = 1.0
+    defer c.scale = k
+    if st.shadow.color >> 24 != 0 { c.shadow(clip, x, y, w, h, r[0], st.shadow, fade) }
+    if st.back != CURRENT && st.back >> 24 != 0 { if round { c.fill_round(clip, x, y, w, h, r, faded(st.back, fade), .None) } else { c.fill(clip, x, y, w, h, faded(st.back, fade)) } } else if st.back == CURRENT { c.fill_round(clip, x, y, w, h, r, faded(st.color, fade), .None) }
+    if st.paint != 0 {
+        let url = p.styles.paints[st.paint.to_u64() - 1].url.clone()
+        if url.is_empty() { c.gradient(clip, x, y, w, h, r[0], p.styles.paints[st.paint.to_u64() - 1], fade) } else if p.asset_ids.lookup(url) is .Some(i) { c.scale = k; p.paint_back(i, st, px + pe.border[3], py + pe.border[0], pw - pe.border[1] - pe.border[3], ph - pe.border[0] - pe.border[2], r[0] / k, mut c, page_clip, fade); c.scale = 1.0 }
+    }
+    if !(st.border_on[0] || st.border_on[1] || st.border_on[2] || st.border_on[3]) { return }
+    let colors: [u32; 4] = [0, 0, 0, 0]
+    let (any, same) = (false, true)
+    for k in 0..4u64 { colors[k] = faded(if st.border_color[k] == CURRENT { st.color } else { st.border_color[k] }, fade); if e.border[k] > 0.0 { any = true } }
+    if !any { return }
+    for k in 0..4u64 { for j in 0..k { if e.border[k] > 0.0 && e.border[j] > 0.0 && colors[k] != colors[j] { same = false } } }
+    if round && same {
+        let color = 0u32
+        for k in 0..4u64 { if e.border[k] > 0.0 { color = colors[k] } }
+        c.fill_round(clip, x, y, w, h, r, color, .Some(e.border))
+        return
+    }
+    if same || (w > e.border[1] + e.border[3] + 2.0 && h > e.border[0] + e.border[2] + 2.0) {
+        c.fill(clip, x, y, w, e.border[0], colors[0])
+        c.fill(clip, x, y + h - e.border[2], w, e.border[2], colors[2])
+        c.fill(clip, x, y + e.border[0], e.border[3], h - e.border[0] - e.border[2], colors[3])
+        c.fill(clip, x + w - e.border[1], y + e.border[0], e.border[1], h - e.border[0] - e.border[2], colors[1])
+        return
+    }
+    // Nothing but borders: the old way to make a triangle.
+    let (x0, y0, x1, y1) = c.span(clip, x, y, w, h)
+    for row in y0..y1 {
+        let fy = (row + c.top).to_f32() + 0.5 - y
+        for col in x0..x1 {
+            let fx = col.to_f32() + 0.5 - x
+            let far: [f32; 4] = [if e.border[0] > 0.0 { fy / e.border[0] } else { 9.0 }, if e.border[1] > 0.0 { (w - fx) / e.border[1] } else { 9.0 }, if e.border[2] > 0.0 { (h - fy) / e.border[2] } else { 9.0 }, if e.border[3] > 0.0 { fx / e.border[3] } else { 9.0 }]
+            let side: u64 = 0
+            for k in 1..4u64 { if far[k] < far[side] { side = k } }
+            let i = (row * c.w + col).to_u64()
+            if far[side] <= 1.0 { c.pixels[i] = over(c.pixels[i], colors[side], clip.lets(col, row + c.top)) }
+        }
+    }
+}
+
+priv fn Site.paint_back(mut p: Site, i: u32, st: Style, x: f32, y: f32, w: f32, h: f32, r: f32, mut c: Canvas, clip: Clip, fade: f32) {
+    let at = i.to_u64() - 1
+    if p.assets[at].state != 2 || y > clip.y1 || y + h < clip.y0 { return }
+    let (nw, nh) = (std.num.max(p.assets[at].w, 1.0), std.num.max(p.assets[at].h, 1.0))
+    let scale = match st.back_fit { 1 => std.num.max(w / nw, h / nh), 2 => std.num.min(w / nw, h / nh), _ => 1.0 }
+    let (iw, ih) = (nw * scale, nh * scale)
+    if st.back_fit == 4 {
+        let (a, b) = (p.styles.px(st.back_w, w), p.styles.px(st.back_h, h))
+        iw = if a == a { a } else if b == b { b * nw / nh } else { nw }
+        ih = if b == b { b } else { iw * nh / nw }
+    }
+    if iw < 0.5 || ih < 0.5 || !p.develop(i, iw, ih) { return }
+    let inner = clip.cut(x, y, w, h)
+    let (ox, oy) = (or_zero(p.styles.px(st.back_x, w - iw)), or_zero(p.styles.px(st.back_y, h - ih)))
+    let a = p.assets[at]
+    if st.back_once || st.back_fit == 1 { c.picture(inner, x + ox, y + oy, iw, ih, a.pixels.view_of(), a.pw, a.ph, fade, r, x, y, w, h); return }
+    // Start left and above, so that it reaches everywhere.
+    let py = y + oy - std.f32.ceil(std.num.max(oy, 0.0) / ih) * ih
+    let steps: u64 = 0
+    while py < y + h && steps < 4000 {
+        if py + ih > inner.y0 && py < inner.y1 {
+            let px = x + ox - std.f32.ceil(std.num.max(ox, 0.0) / iw) * iw
+            while px < x + w && steps < 4000 { c.picture(inner, px, py, iw, ih, a.pixels.view_of(), a.pw, a.ph, fade, r, x, y, w, h); px += iw; steps += 1 }
+        }
+        py += ih
+        steps += 1
+    }
+}
+
+/// Paints a box without what it holds, except that fields and pictures come whole.
+priv fn Site.paint_itself(mut p: Site, b: u32, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let k = p.boxes[b.to_u64()]
+    if k.inside == .Inline || k.inside == .Break || b == 1 { return }
+    let st = p.styles.list[k.style.to_u64()]
+    if !st.visible { return }
+    let reach = 40.0 + st.shadow.blur
+    if k.ay > clip.y1 + reach || k.ay + k.h < clip.y0 - reach { return }
+    let e = p.edges(b, k.around)
+    if k.w > 0.0 && k.h > 0.0 { p.paint_frame(st, k.ax, k.ay, k.w, k.h, e, mut c, clip, fade) }
+    if st.display == .ListItem && st.marker != .None && k.made == 0 { p.paint_marker(b, st, e, mut c, clip, fade, mut emoji) }
+    if k.inside == .Replaced { p.paint_replaced(b, st, e, mut c, clip, fade, mut emoji) }
+}
+
+priv fn Site.paint_marker(mut p: Site, b: u32, st: Style, e: Edges, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let k = p.boxes[b.to_u64()]
+    let line = k.ay + (if k.base >= 0.0 { k.base } else { e.border[0] + e.padding[0] + st.size })
+    let color = faded(st.color, fade)
+    if st.marker == .Disc || st.marker == .Circle || st.marker == .Square {
+        let side = std.num.max(st.size * 0.35, 3.0)
+        let (x, y) = (k.ax + e.padding[3] - st.size * 0.6 - side, line - st.size * 0.33 - side / 2.0)
+        let r = if st.marker == .Square { 0.0 } else { side / 2.0 }
+        c.fill_round(clip, x, y, side, side, [r, r, r, r], color, if st.marker == .Circle { .Some([1.0, 1.0, 1.0, 1.0]) } else { Option<[f32; 4]>.None })
+        return
+    }
+    let number: i32 = 1
+    let i = p.dom.nodes[k.node.to_u64()].prev
+    let own = number_attr(p.dom, k.node, "value")
+    while i != 0 { if p.dom.is(i, "li") { number += 1 }; i = p.dom.nodes[i.to_u64()].prev }
+    let start = number_attr(p.dom, p.dom.parent(k.node), "start")
+    if own == own { number = own.to_i32() } else if start == start { number += start.to_i32() - 1 }
+    let text = "$number."
+    if st.marker == .Alpha && number > 0 && number < 27 { text = std.text.from_utf8_lossy([(96 + number).to_u8(), '.']) }
+    let wide = p.fonts.width(slot_of(st.face, st.bold, st.italic), text, st.size, 0.0)
+    let _ = draw_text(mut p.fonts, mut c, clip, text, 0, text.len(), k.ax + e.padding[3] - wide - st.size * 0.4, line, st, color, mut emoji)
+}
+
+priv fn Site.paint_replaced(mut p: Site, b: u32, st: Style, e: Edges, mut c: Canvas, clip: Clip, fade: f32, mut emoji: Map<u64, Vec<u32>>) needs { std.sys.Fs } {
+    let k = p.boxes[b.to_u64()]
+    let n = k.node
+    let (x, y, w, h) = (k.ax + e.border[3] + e.padding[3], k.ay + e.border[0] + e.padding[0], std.num.max(k.w - e.across(), 0.0), std.num.max(k.h - e.along(), 0.0))
+    if w < 1.0 || h < 1.0 { return }
+    let name = p.dom.nodes[n.to_u64()].text.clone()
+    let inner = clip.cut(x, y, w, h)
+    let color = faded(st.color, fade)
+    let slot = slot_of(st.face, st.bold, st.italic)
+    let (up, down) = p.fonts.heights(slot)
+    let middle = y + (h + (up - down) * st.size) / 2.0
+    match name {
+        "svg" => {
+            if w > 3000.0 || h > 3000.0 || inner.is_empty() { return }
+            let id = "svg:$n:${p.dom.version}:${snap(w)}x${snap(h)}:${st.color}"
+            let i = if p.asset_ids.lookup(id) is .Some(i) { i } else {
+                let text = p.svg_file(n, w, h)
+                // The same icon shows many times; one picture will do.
+                let i = p.asset("svg:$text")
+                if p.assets[i.to_u64() - 1].state == 0 { let b: [u8] = text; p.assets[i.to_u64() - 1].bytes = b.to_vec(); p.assets[i.to_u64() - 1].state = 2; p.assets[i.to_u64() - 1].vector = true; p.assets[i.to_u64() - 1].w = w; p.assets[i.to_u64() - 1].h = h }
+                p.asset_ids.insert(id, i)
+                i
+            }
+            if p.develop(i, w, h) { let a = p.assets[i.to_u64() - 1]; c.picture(inner, x, y, w, h, a.pixels.view_of(), a.pw, a.ph, fade, 0.0, x, y, w, h) }
+        },
+        "img" | "video" | "canvas" | "object" | "embed" => {
+            if inner.is_empty() { return }
+            let i = p.pictures.lookup(n) ?? 0
+            let ready = i != 0 && p.assets[i.to_u64() - 1].state == 2
+            if ready {
+                let (nw, nh) = (std.num.max(p.assets[i.to_u64() - 1].w, 1.0), std.num.max(p.assets[i.to_u64() - 1].h, 1.0))
+                let scale = match st.fit { 1 => std.num.max(w / nw, h / nh), 2 => std.num.min(w / nw, h / nh), _ => 1.0 }
+                let (iw, ih) = if st.fit == 3 { (w, h) } else { (nw * scale, nh * scale) }
+                if !p.develop(i, iw, ih) { return }
+                let r = std.num.min(or_zero(p.styles.px(st.radius[0], std.num.min(k.w, k.h))), std.num.min(w, h) / 2.0)
+                let a = p.assets[i.to_u64() - 1]
+                c.picture(inner, x + (w - iw) / 2.0, y + (h - ih) / 2.0, iw, ih, a.pixels.view_of(), a.pw, a.ph, fade, r, x, y, w, h)
+                return
+            }
+            if name == "video" {
+                // Videos don't play here; show where one is.
+                c.fill(inner, x, y, w, h, 0xFF202020)
+                let _ = draw_text(mut p.fonts, mut c, inner, "\u{25B6}", 0, 3, x + w / 2.0 - 12.0, y + h / 2.0 + 10.0, Style { size: 28.0, face: .Sans, ..st }, 0xFFE0E0E0, mut emoji)
+                return
+            }
+            let alt = p.dom.attr_text(n, "alt")
+            if name == "img" && !alt.is_empty() && i != 0 && p.assets[i.to_u64() - 1].state == 3 { let _ = draw_text(mut p.fonts, mut c, inner, alt, 0, alt.len(), x, y + up * st.size, st, color, mut emoji) }
+        },
+        "input" | "textarea" | "select" => {
+            let kind = if name == "input" { p.dom.attr_text(n, "type").ascii_lower_str() } else { name.clone() }
+            if kind == "checkbox" || kind == "radio" {
+                if p.dom.is_ticked(n) {
+                    c.fill_round(clip, k.ax, k.ay, k.w, k.h, if kind == "radio" { [k.w / 2.0, k.w / 2.0, k.w / 2.0, k.w / 2.0] } else { [2.0, 2.0, 2.0, 2.0] }, 0xFF1A73E8, .None)
+                    c.fill_round(clip, k.ax + k.w * 0.3, k.ay + k.h * 0.3, k.w * 0.4, k.h * 0.4, [k.w * 0.2, k.w * 0.2, k.w * 0.2, k.w * 0.2], 0xFFFFFFFF, .None)
+                }
+                return
+            }
+            if p.dom.focus == n { c.fill_round(clip, k.ax - 1.0, k.ay - 1.0, k.w + 2.0, k.h + 2.0, [3.0, 3.0, 3.0, 3.0], 0xFF1A73E8, .Some([2.0, 2.0, 2.0, 2.0])) }
+            let text = p.dom.value_of(n)
+            if kind == "select" { let o = p.dom.chosen_option(n); text = if o == 0 { "" } else { p.dom.words(o).trim() }; let _ = draw_text(mut p.fonts, mut c, clip, "\u{25BE}", 0, 3, k.ax + k.w - 16.0, middle, st, color, mut emoji) }
+            let active = p.dom.focus == n && name != "select"
+            let (anchor, caret) = if active { p.dom.caret_span(n, text) } else { (0u64, 0u64) }
+            if kind == "password" && active { anchor = dots_to(text, anchor); caret = dots_to(text, caret) }
+            if kind == "password" { let dots = ""; for _ in text.chars() { dots.push("\u{2022}") }; text = dots }
+            let shown = color
+            if text.is_empty() {
+                text = match kind { "submit" => "Submit", "reset" => "Reset", _ => p.dom.attr_text(n, "placeholder") }
+                if kind != "submit" && kind != "reset" { shown = faded(0xFF757575, fade) }
+            }
+            let (low, high) = (std.num.min(anchor, caret), std.num.max(anchor, caret))
+            let typed = active && !p.dom.value_of(n).is_empty()
+            let (spot, spot_line) = (x, middle)
+            if name == "textarea" {
+                let line = y + up * st.size
+                spot_line = line
+                let at: u64 = 0
+                for part in split_outside_lines(text) {
+                    let last = at + part.len()
+                    if typed && low < high && low <= last && high >= at {
+                        let (a, z) = (low.saturating_sub(at), std.num.min(high, last) - at)
+                        let before = span_width(mut p.fonts, st, part, 0, a)
+                        c.fill(inner, x + before, line - up * st.size, span_width(mut p.fonts, st, part, a, z), (up + down) * st.size, 0x553B82F6)
+                    }
+                    if typed && caret >= at && caret <= last { spot = x + span_width(mut p.fonts, st, part, 0, caret - at); spot_line = line }
+                    let _ = draw_text(mut p.fonts, mut c, inner, part, 0, part.len(), x, line, st, shown, mut emoji)
+                    line += line_height(st)
+                    at = last + 1
+                }
+            } else {
+                let wide = p.fonts.width(slot, text, st.size, st.spacing)
+                let centred = kind == "submit" || kind == "button" || kind == "reset"
+                let to_caret = if typed { span_width(mut p.fonts, st, text, 0, caret) } else { 0.0f32 }
+                let from = if centred { x + (w - wide) / 2.0 } else { field_start(x, w, to_caret) }
+                spot = from + to_caret
+                if typed && low < high { let before = span_width(mut p.fonts, st, text, 0, low); c.fill(inner, from + before, middle - up * st.size, span_width(mut p.fonts, st, text, low, high), (up + down) * st.size, 0x553B82F6) }
+                let _ = draw_text(mut p.fonts, mut c, inner, text, 0, text.len(), from, middle, st, shown, mut emoji)
+            }
+            if active { c.fill(clip, spot, spot_line - up * st.size, 1.0, (up + down) * st.size, color) }
+        },
+        "progress" | "meter" => {
+            let most = number_attr(p.dom, n, "max")
+            let v = or_zero(number_attr(p.dom, n, "value")) / (if most == most && most > 0.0 { most } else { 1.0 })
+            c.fill_round(clip, x, y, w, h, [h / 2.0, h / 2.0, h / 2.0, h / 2.0], 0xFFE0E0E0, .None)
+            c.fill_round(clip, x, y, w * std.num.clamp(v, 0.0, 1.0), h, [h / 2.0, h / 2.0, h / 2.0, h / 2.0], 0xFF1A73E8, .None)
+        },
+        _ => {},
+    }
+}
+
+priv fn split_outside_lines(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split_views(t, "\n") { out.push(l.to_owned()) }
+    out
+}
+
+/// The part of the page in view as a picture.
+pub fn Site.shot(mut p: Site) -> image.Image needs { std.sys.Fs } {
+    let (w, h) = (p.width.to_i32(), p.height.to_i32())
+    let out: Vec<u8> = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    // An agent counts in pixels of the page.
+    let scale = std.mem.replace(mut p.scale, 1.0)
+    let c = Canvas.new(w, STRIP)
+    p.paints += 1
+    let y: i32 = 0
+    while y < h {
+        c.top = p.scroll.to_i32() + y
+        p.paint(mut c)
+        let rows = std.num.min(STRIP, h - y)
+        for i in 0..(rows * w).to_u64() { let v = c.pixels[i]; out.push((v >> 16 & 255).to_u8()); out.push((v >> 8 & 255).to_u8()); out.push((v & 255).to_u8()); out.push(255) }
+        y += STRIP
+    }
+    p.scale = scale
+    p.forget_pictures()
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+/// How many rows are painted at a time.
+pub const STRIP: i32 = 128
+
+// ---- what is at a place ----
+
+/// The element that shows at a place on the page, or 0.
+pub fn Site.hit(p: Site, x: f32, y: f32) -> u32 {
+    if p.boxes.len() < 2 { return 0 }
+    let clip = Clip { x0: 0.0, y0: p.scroll, x1: p.width, y1: p.scroll + p.height }
+    let b = p.hit_group(1, x, y, clip)
+    let n = if b == 0 { 0u32 } else { p.boxes[b.to_u64()].node }
+    while n != 0 && p.dom.nodes[n.to_u64()].kind != ELEMENT { n = p.dom.parent(n) }
+    n
+}
+
+priv fn Clip.has(c: Clip, x: f32, y: f32) -> bool { x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1 }
+
+/// Goes the way that painting goes; what is painted last is on top.
+priv fn Site.hit_group(p: Site, b: u32, x: f32, y: f32, clip: Clip) -> u32 {
+    let layers: Vec<Layer> = []
+    let inner = p.clip_inside(b, clip)
+    p.find_layers(b, inner, inner, mut layers)
+    if layers.len() > 1 { layers.sort_by({ (a: Layer, z: Layer) -> Ordering => if a.z == z.z { a.of.cmp(z.of) } else { a.z.cmp(z.z) } }) }
+    let i = layers.len()
+    while i > 0 { i -= 1; if layers[i].z >= 0 { let r = p.hit_layer(layers[i], x, y); if r != 0 { return r } } }
+    let r = p.hit_inside(b, x, y, inner)
+    if r != 0 { return r }
+    i = layers.len()
+    while i > 0 { i -= 1; if layers[i].z < 0 { let r = p.hit_layer(layers[i], x, y); if r != 0 { return r } } }
+    p.hit_itself(b, x, y, clip)
+}
+
+priv fn Site.hit_layer(p: Site, l: Layer, x: f32, y: f32) -> u32 {
+    if is_group(p.style_of(l.of)) { return p.hit_group(l.of, x, y, l.clip) }
+    let r = p.hit_inside(l.of, x, y, p.clip_inside(l.of, l.clip))
+    if r != 0 { r } else { p.hit_itself(l.of, x, y, l.clip) }
+}
+
+priv fn Site.hit_itself(p: Site, b: u32, x: f32, y: f32, clip: Clip) -> u32 {
+    let k = p.boxes[b.to_u64()]
+    if k.inside == .Inline || k.inside == .Break || k.inside == .Text { return 0 }
+    let st = p.style_of(b)
+    if !st.visible || st.no_pointer || !clip.has(x, y) || x < k.ax || y < k.ay || x >= k.ax + k.w || y >= k.ay + k.h { return 0 }
+    b
+}
+
+priv fn Site.hit_inside(p: Site, b: u32, x: f32, y: f32, clip: Clip) -> u32 {
+    if !clip.has(x, y) { return 0 }
+    let k = p.boxes[b.to_u64()]
+    let found = 0u32
+    let a = k.first
+    while a != 0 {
+        let j = p.boxes[a.to_u64()]
+        if j.inside != .Text && !is_layer(j, p.style_of(a)) {
+            let r = if j.first != 0 { p.hit_inside(a, x, y, p.clip_inside(a, clip)) } else { 0u32 }
+            if r == 0 { r = p.hit_itself(a, x, y, clip) }
+            if r != 0 { found = r }
+        }
+        a = j.next
+    }
+    if found != 0 { return found }
+    for i in k.pieces.to_u64()..std.num.max(k.pieces_end, k.pieces).to_u64() {
+        let q = p.pieces[i]
+        let (qx, qy) = (k.ax + q.x, k.ay + q.y)
+        if x < qx || x >= qx + q.w || y < qy || y >= qy + q.h { continue }
+        let st = p.style_of(q.of)
+        if st.visible && !st.no_pointer { found = q.of }
+    }
+    found
+}
+
+/// Where the dots reach that stand for the first `at` bytes of a password.
+priv fn dots_to(text: str, at: u64) -> u64 { let k: u64 = 0; for _ in text[0..at].chars() { k += 3 }; k }

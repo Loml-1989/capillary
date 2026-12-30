@@ -1,0 +1,338 @@
+/// The tab as a process of its own: it takes orders on standard input and answers on standard output.
+/// When it ends, all its memory is free again, and if a page breaks it, nothing else is harmed.
+namespace capillary
+
+pub extern service Sys {
+    fn read(fd: i32, mut into: [u8]) -> i64 = "cap_read"
+    fn write(fd: i32, bytes: [u8]) -> i32 = "cap_write"
+    fn confine() -> i32 = "cap_confine"
+    fn trim() = "cap_trim"
+    fn script_bytes() -> i64 = "cap_js_used"
+    fn heap(what: i32) -> i64 = "cap_heap"
+}
+
+/// How much memory the scripts of a page may take, and how long they may run in one go.
+priv const SCRIPT_BYTES: u64 = 128_000_000
+priv const SCRIPT_MS: i32 = 6000
+/// How many files are fetched at once.
+priv const FETCHERS: u64 = 12
+
+/// Waiting for the page to come to rest, to answer then.
+priv struct Busy { since: u64, limit_ms: u64 }
+
+/// Turns fields into the bytes of an order: their length, then the fields with zeros between.
+pub fn packed(fields: [str]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0, 0, 0]
+    for i in 0..fields.len() { if i > 0 { out.push(0) }; let b: [u8] = fields[i]; for c in b { out.push(c) } }
+    set_length(mut out)
+    out
+}
+priv fn set_length(mut out: Vec<u8>) { let n = out.len() - 4; for i in 0..4u64 { out[i] = (n >> (i * 8) & 255).to_u8() } }
+pub fn length_at(b: [u8]) -> u64 { b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24 }
+
+priv fn respond(good: bool, bytes: [u8]) needs { Sys } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 5)
+    let n = bytes.len() + 1
+    for i in 0..4u64 { out.push_byte((n >> (i * 8) & 255).to_u8()) }
+    out.push_byte(if good { 1 } else { 0 })
+    out.push_bytes(bytes)
+    let _ = Sys.write(1, out.view_of())
+}
+
+pub fn run_engine(local: bool) -> u8
+    needs { http.Client, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.tasks.Tasks, Js, Sys, Desk } fails { std.sys.IoError }
+{
+    let t = Tab.new(local, 1280.0, 800.0)?
+    let raw = match std.hot.try_box_new<Tab>(move t) { .Ok(r) => r, .Err(t) => { t.close(); return 1 } }
+    let queue = std.sys.Poll.open()?
+    std.sys.Poll.register(mut queue, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let waker = queue.waker(std.sys.Token { raw: 2 })?
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.new<Ask>(0)
+    let got: std.sync.Channel<Got> = std.sync.Channel.new<Got>(0)
+    let _ = Sys.confine()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..FETCHERS { tasks.push_linear(fork { fetch_for(asks, got, waker) }) }
+        run_loop(raw, asks, got, mut queue)
+        asks.close()
+        // Whatever is still on its way isn't wanted any more.
+        Vec.drain_with(move tasks) { move k => k.cancel() }
+    }
+    asks.release()
+    got.release()
+    waker.release()
+    let _ = std.sys.Poll.close(mut queue) ?? ()
+    std.hot.box_into_inner<Tab>(raw).close()
+    0
+}
+
+/// Does a step with the tab at home, so that the page's scripts can reach it.
+priv fn do_step(raw: u64, move t: Tab, move step: Step) -> Tab needs { std.sys.Fs, std.sys.Clock, Js } {
+    t.laid_in_turn = 0
+    match step {
+        .Rest => {},
+        .Close => { std.hot.box_put<Tab>(raw, move t); Js.close(); t = std.hot.box_take<Tab>(raw) },
+        .Open => {
+            std.hot.box_put<Tab>(raw, move t)
+            let bad = Js.open(raw, SCRIPT_BYTES) != 0
+            t = std.hot.box_take<Tab>(raw)
+            if bad { t.js = false; t.scripts = []; t.open_noscripts() }
+        },
+        .Run { text, name, module, node, at } => {
+            std.hot.box_put<Tab>(raw, move t)
+            if !module { let _ = Js.call(7, node.to_i64(), 0, "", 1000) }
+            let bad = Js.run(text, name, if module { 1 } else { 0 }, SCRIPT_MS) != 0
+            if !module { let _ = Js.call(7, 0, 0, "", 1000) }
+            t = std.hot.box_take<Tab>(raw)
+            t.ran(at, bad)
+        },
+        .Call { what, a, b, s, then } => {
+            if what == 0 { t.before_click(a.to_u32()); return t }
+            let r = 0.0f64
+            if t.js {
+                std.hot.box_put<Tab>(raw, move t)
+                r = Js.call(what, a, b, s, SCRIPT_MS)
+                t = std.hot.box_take<Tab>(raw)
+            }
+            t.told(move then, r == 1.0 && (what == 2 || what == 3 || what == 4 || what == 12 || what == 15))
+        },
+    }
+    t
+}
+
+priv fn call_js(raw: u64, move t: Tab, what: i32, mut r: f64) -> Tab needs { Js } {
+    t.laid_in_turn = 0
+    std.hot.box_put<Tab>(raw, move t)
+    r = Js.call(what, 0, 0, "", SCRIPT_MS)
+    std.hot.box_take<Tab>(raw)
+}
+
+priv fn run_loop(raw: u64, asks: std.sync.Channel<Ask>, got: std.sync.Channel<Got>, mut queue: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, Js, Sys, Desk }
+{
+    let t = std.hot.box_take<Tab>(raw)
+    let input = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let events: Vec<std.sys.PollEvent> = []
+    let busy: Option<Busy> = .None
+    let (timer_at, frame_at, fresh_at): (u64, u64, u64) = (std.u64.MAX, std.u64.MAX, 0)
+    let stirred = true
+    let screens: Vec<Screen> = []
+    let glide_at = std.u64.MAX
+    let shown_at: u64 = 0
+    let (seen_version, seen_scroll, seen_x) = (0u64, -1.0f32, 0u64)
+    while true {
+        let now = std.sys.Clock.now()
+        t.now = now
+        while true { match got.try_recv() { .Ok(g) => { t.take(move g); stirred = true }, .Err(_) => break } }
+        let step = t.next()
+        let worked = !(step is .Rest)
+        if worked { t = do_step(raw, move t, move step); stirred = true }
+        while !t.out.is_empty() { let a = t.out.remove(0) catch { _ => break }; let _ = asks.send(move a) }
+        let awake = t.shown || busy is .Some(_)
+        if worked { continue }
+        if t.js && awake {
+            if stirred || now >= timer_at {
+                stirred = false
+                let r = 0.0f64
+                t = call_js(raw, move t, 1, mut r)
+                timer_at = if r < 0.0 { std.u64.MAX } else { now + std.num.max((r * 1_000_000.0).to_u64(), if t.shown { 15_000_000u64 } else { 1_000_000 }) }
+                t = call_js(raw, move t, 11, mut r)
+                if (r == 1.0 || t.watching) && frame_at == std.u64.MAX { frame_at = now + 16_000_000 }
+                if !t.todo.is_empty() || t.scanned != t.site.dom.version { continue }
+            }
+            if now >= frame_at {
+                t.freshen(false)
+                let r = 0.0f64
+                let before = t.site.dom.version
+                t = call_js(raw, move t, 6, mut r)
+                frame_at = if r % 2.0 == 1.0 { now + (if t.shown { 33_000_000u64 } else { 50_000_000 }) } else { std.u64.MAX }
+                if t.site.dom.version != before { stirred = true; continue }
+            }
+        }
+        if !t.later.is_empty() && now.saturating_sub(t.moved) > 300_000_000 { let (x, y) = t.later[0]; t.later = []; t.tap(x, y); stirred = true; continue }
+        if awake && (!t.is_loading() || now >= fresh_at) {
+            t.freshen(false)
+            t.want_pictures()
+            fresh_at = now + std.num.max(200_000_000, t.laid_cost * 5)
+            if !t.out.is_empty() || !t.todo.is_empty() { continue }
+        }
+        if busy is .Some(b) {
+            let late = (now - b.since) / 1_000_000 > b.limit_ms
+            if (t.is_still() && t.later.is_empty()) || late || (!t.failed.is_empty() && !t.is_loading()) {
+                busy = .None
+                if t.failed.is_empty() { respond(true, "") } else { let why = std.mem.take(mut t.failed); respond(false, why) }
+                Js.gc()
+                Sys.trim()
+                continue
+            }
+        }
+        // Take the next order only when the last is done.
+        if busy is .None && input.len() >= 4 && input.len() >= 4 + length_at(input.view_of()) {
+            let n = length_at(input.view_of())
+            let fields = split_plain(std.text.from_utf8_lossy(input.view_range(4, 4 + n)), "\0")
+            input.consume(4 + n)
+            t.freshen(false)
+            if field(fields, 0) == "show" || field(fields, 0) == "hide" {
+                let show = field(fields, 0) == "show"
+                if show && screens.is_empty() {
+                    let made = Screen.open() catch { Trouble { why } => { respond(false, why); continue } }
+                    let _ = std.sys.Poll.register(mut queue, made.fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable)) ?? ()
+                    screens.push(made)
+                    t.shown = true
+                }
+                if !show { t.hide(mut screens, mut queue) }
+                respond(true, "")
+                stirred = true
+                continue
+            }
+            let limit = t.order(fields) catch { Trouble { why } => { respond(false, why); 0u64 } }
+            if limit > 0 { busy = .Some(Busy { since: std.sys.Clock.now(), limit_ms: limit }); t.changed = std.sys.Clock.now(); t.acted = t.changed }
+            stirred = true
+            continue
+        }
+        if t.shown {
+            // What the page or the user's keys ask of the window.
+            if !t.hand.copy.is_empty() { let text = t.hand.copy[0].clone(); t.hand.copy = []; screens[0].offer_text(text) }
+            if t.hand.wants_paste { t.hand.wants_paste = false; let text = screens[0].pasted(); t.paste(text); stirred = true; continue }
+            if t.hand.wants_full { t.hand.wants_full = false; screens[0].toggle_full() }
+            if t.hand.wants_close { t.hand.wants_close = false; screens[0].gone = true }
+            screens[0].point(t.hand.cursor)
+            glide_at = t.glide_on()
+            if t.restore > 0.0 {
+                if t.site.long - t.site.height >= t.restore { let y = t.restore; t.restore = 0.0; t.scroll_to(y) } else if t.ready == 2 && now.saturating_sub(t.ready_at) > 4_000_000_000 { t.restore = 0.0 }
+            }
+            screens[0].flush()
+            let gliding = now.saturating_sub(t.moved) < 320_000_000
+            if now >= screens[0].repeat_at && !screens[0].held_key.is_empty() {
+                let dids: Vec<Did> = []
+                let key = screens[0].held_key.clone()
+                screens[0].typed(key, mut dids)
+                screens[0].repeat_at = now + 40_000_000
+                for d in dids { t.obey_user(d) }
+                continue
+            }
+            let mark = t.x.to_i64().to_u64() * 100000 + t.y.to_i64().to_u64() + (if t.is_loading() { 7u64 } else { 0 }) + t.hand.version * 1_000_000_007
+            if seen_version != t.site.dom.version + t.site.paints_wanted() || seen_scroll != t.site.scroll || seen_x != mark || gliding { screens[0].dirty = true }
+            if screens[0].dirty && now >= shown_at {
+                seen_version = t.site.dom.version + t.site.paints_wanted()
+                seen_scroll = t.site.scroll
+                seen_x = mark
+                let took = std.sys.Clock.now()
+                screens[0].show(mut t, took)
+                shown_at = std.sys.Clock.now() + std.num.max(16_000_000, std.sys.Clock.now().saturating_sub(took))
+            }
+        }
+        let until = if !awake { std.u64.MAX } else { std.num.min(std.num.min(timer_at, frame_at), if busy is .Some(_) { now + 40_000_000 } else { std.u64.MAX }) }
+        if t.shown { until = std.num.min(until, glide_at); until = std.num.min(until, std.num.min(screens[0].repeat_at, if screens[0].dirty || now.saturating_sub(t.moved) < 320_000_000 { std.num.max(shown_at, now + 4_000_000) } else { std.u64.MAX })) }
+        let wait: Option<u64> = if until == std.u64.MAX { .None } else { .Some(until.saturating_sub(std.sys.Clock.now())) }
+        let _ = std.sys.Poll.wait(mut queue, mut events, wait) catch { std.sys.IoError { .. } => 0u64 }
+        let over = false
+        for e in events {
+            if e.token.raw == 1 {
+                let n = Sys.read(0, mut chunk)
+                if n > 0 { input.push_bytes(chunk.view_of()[0..n.to_u64()]) } else if n != -2 { over = true }
+            }
+        }
+        if over { break }
+        if t.shown {
+            for d in screens[0].receive(now) { t.obey_user(d); stirred = true }
+            if screens[0].gone { t.hide(mut screens, mut queue); t.dialog = "the user closed the window; the page goes on without it" } else {
+                let scale = screens[0].scale * t.zoom
+                let (w, h) = (screens[0].w.to_f32() / t.zoom, (screens[0].h - screens[0].bar_high).to_f32() / t.zoom)
+                if t.site.width != w || t.site.height != h || t.site.scale != scale {
+                    t.site.scale = scale
+                    t.site.width = w; t.site.height = h; t.css_dirty = true; t.site.dom.version += 1; if t.js { t.todo.push(call(4, 0, "resize")) } }
+            }
+        }
+    }
+    t.hide(mut screens, mut queue)
+    std.hot.box_put<Tab>(raw, move t)
+    Js.close()
+}
+
+priv fn Tab.hide(mut t: Tab, mut screens: Vec<Screen>, mut queue: std.sys.Poller) needs { std.sys.Poll, Desk, Sys } {
+    if screens.is_empty() { return }
+    let _ = std.sys.Poll.deregister(mut queue, screens[0].fd) ?? ()
+    screens[0].close()
+    screens = []
+    t.shown = false
+    t.site.scale = 1.0
+    t.zoom = 1.0
+    Sys.trim()
+}
+
+/// Does what the user did in the window.
+priv fn Tab.obey_user(mut t: Tab, d: Did) needs { std.sys.Clock, std.sys.Fs } {
+    let z = t.zoom
+    if !(d is .Moved { .. }) { t.touched = std.sys.Clock.now() }
+    match d {
+        .Moved { x, y } => { if y >= 0.0 || t.hand.pressed || t.hand.grip { t.moved = 0; t.user_move(x / z, y / z) } },
+        .Pressed { x, y } => { t.moved = 0; t.user_down(x / z, y / z) },
+        .Released { x, y } => t.user_up(x / z, y / z),
+        .Wheeled { by, x, y, finger, zoom } => t.user_wheel(by / z, x / z, y / z, finger, zoom),
+        .Key { key } => t.user_key(key),
+        .Go { url } => t.go(if url.contains("://") { url } else { "https://$url" }, "GET", "", PUSH),
+        // Pages that change without loading have a past of their own.
+        .Back => if t.js { t.todo.push(Step.Call { what: 12, a: 0, b: 0, s: "", then: .Leave }) } else { let _ = t.go_back() },
+        .Forward => if t.future.is_empty() && t.js { t.todo.push(Step.Call { what: 14, a: 0, b: 0, s: "", then: .Nothing }) } else { t.go_on() },
+        .Reload => t.go(t.url.clone(), "GET", "", REPLACE),
+    }
+}
+
+priv fn field(f: Vec<str>, i: u64) -> str { if i < f.len() { f[i].clone() } else { "" } }
+priv fn whole_number(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0 } }
+
+/// Begins with an order. Returns how long to wait for the page to come to rest, or 0 if it was answered.
+pub fn Tab.order(mut t: Tab, f: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Clock, Sys } fails { Trouble } {
+    t.failed = ""
+    let calm: u64 = 14_000
+    match field(f, 0) {
+        "go" => { t.go(field(f, 1), "GET", "", PUSH); return 25_000 },
+        "back" => { if !t.go_back() { fail Trouble { why: "there is no earlier page" } }; return 25_000 },
+        "click" => {
+            let n = whole_number(field(f, 1)).to_u32()
+            let (x, y) = t.aim(n)?
+            t.tap_seen(x, y)
+            return calm
+        },
+        "fill" => {
+            let n = whole_number(field(f, 1)).to_u32()
+            let (x, y) = t.aim(n)?
+            if t.shown { t.glide(x, y) }
+            t.point_at(x, y)
+            t.fill(n, field(f, 3))?
+            if field(f, 2) == "1" { t.key("Enter") }
+            return calm
+        },
+        "tap" => { t.tap_seen(whole_number(field(f, 1)).to_f32(), whole_number(field(f, 2)).to_f32()); return calm },
+        "type" => {
+            if !field(f, 2).is_empty() { if t.site.dom.focus == 0 { fail Trouble { why: "nothing has the focus; click or tap on a field first" } }; t.insert_text(field(f, 2)) }
+            let key = field(f, 1)
+            if !key.is_empty() { if key_code(key) == 0 || (key.len() == 1 && key != " ") { fail Trouble { why: "the keys are Enter, Tab, Escape, Backspace, Delete, Space, PageUp, PageDown, Home, End and ArrowLeft, ArrowUp, ArrowRight, ArrowDown" } }; t.key(key) }
+            return calm
+        },
+        "scroll" => { t.scroll_by(whole_number(field(f, 1)).to_f32(), t.x, t.y); return 5000 },
+        "snap" => { let said = std.mem.take(mut t.dialog); respond(true, "${t.url}\0$said\0${t.status}\0${t.snapshot()}") },
+        "cookie" => {
+            // Any number of them, each as host, path, whether it is only for HTTPS, and line.
+            let i: u64 = 1
+            while i + 3 < f.len() { let _ = t.jar.store_set_cookie(f[i], f[i + 1], f[i + 2] == "1", f[i + 3], std.time.wall_ns() / 1_000_000_000); i += 4 }
+            respond(true, "")
+        },
+        "news" => { let all = ""; for one in std.mem.replace(mut t.news, []) { if !all.is_empty() { all.push("\0") }; all.push(one) }; respond(true, all) },
+        "shown" => respond(true, if t.shown { "1" } else { "" }),
+        "log" => { let all = ""; for l in t.log { all.push(l); all.push("\n") }; respond(true, all) },
+        "eval" => { if !t.js { fail Trouble { why: "the page has no scripts" } }; t.todo.push(call(13, 0, field(f, 1))); return 3000 },
+        "loads" => { let all = "ready ${t.ready} scripts "; for s in t.scripts { all.push("${s.state}") }; for l in t.loads.values_view() { all.push("\n${l.url}") }; respond(true, all) },
+        "said" => { let said = std.mem.take(mut t.said); respond(true, said) },
+        "shot" => {
+            let picture = t.site.shot()
+            let bytes = image.jpeg_encode(picture, 70) catch { _ => fail Trouble { why: "the picture could not be made" } }
+            respond(true, bytes.view_of())
+        },
+        "memory" => { let css_bytes: u64 = 0; for c in t.css.values_view() { css_bytes += c.text.len() }; let (nodes, boxes, pictures) = (t.site.dom.nodes.len(), t.site.boxes.len(), t.site.assets.len()); respond(true, "scripts ${Sys.script_bytes() / 1_048_576} MB, heap ${Sys.heap(0) / 1_048_576} + free ${Sys.heap(1) / 1_048_576}, sheets ${css_bytes / 1024} KB, nodes $nodes, boxes $boxes, laid ${t.spent[0]} times, ms ${t.spent[1] / 1_000_000}+${t.spent[2] / 1_000_000}, pieces ${t.site.pieces.len()}, styles ${t.site.styles.list.len()}, pictures $pictures, rules ${t.site.sheet.rules.len()} (${t.site.sheet.others.len()})") },
+        _ => fail Trouble { why: "the tab doesn't know that order" },
+    }
+    0
+}

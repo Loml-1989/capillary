@@ -1,0 +1,38 @@
+namespace capillary
+
+priv fn joined(base: str, href: str) -> str { join_url(base, href) ?? "-" }
+
+test "addresses are joined as browsers do" {
+    let b = "https://a.com/x/y?q=1#h"
+    assert joined(b, "z") == "https://a.com/x/z"
+    assert joined(b, "../z/./w/..") == "https://a.com/z/"
+    assert joined(b, "//b.org") == "https://b.org/"
+    assert joined(b, "?k") == "https://a.com/x/y?k"
+    assert joined(b, "#n") == "https://a.com/x/y?q=1#n"
+    assert joined(b, "") == "https://a.com/x/y?q=1"
+    assert joined(b, "HTTP://B.org:80/ä b") == "http://b.org/%C3%A4%20b"
+    assert joined(b, "mailto:x@y.z") == "mailto:x@y.z"
+    assert joined("about:blank", "z") == "-"
+    assert joined(b, "https://a b/") == "-"
+    assert joined("x:/", "/s/../a.svg") == "x:/a.svg"
+}
+
+test "an address comes apart" {
+    let .Some(p) = parts_of("https://u:p@a.com:8080/x?y#z") else { assert false; return }
+    assert p.user == "u" && p.password == "p" && p.port == "8080" && p.query == "?y" && p.hash == "#z"
+    assert p.origin() == "https://a.com:8080"
+}
+
+test "sites belong together by name" {
+    assert same_site("www.a.com", "cdn.a.com")
+    assert !same_site("a.co.uk", "b.co.uk")
+    assert !same_site("x.github.io", "y.github.io")
+    assert !same_site("10.0.0.1", "11.0.0.1")
+}
+
+test "data addresses hold their bytes" {
+    let .Some((kind, b)) = data_of("data:text/plain;base64,aGk=") else { assert false; return }
+    assert kind == "text/plain" && b.len() == 2
+    let .Some((_, c)) = data_of("data:,a%20b") else { assert false; return }
+    assert c.len() == 3
+}

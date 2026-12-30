@@ -1,0 +1,4 @@
+/capillary
+*.o
+.blood/
+__pycache__/

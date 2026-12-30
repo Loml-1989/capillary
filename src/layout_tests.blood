@@ -1,0 +1,93 @@
+namespace capillary
+
+priv fn arranged(css: str, body: str) -> Site needs { std.sys.Fs } {
+    let p = Site.new(Fonts.open(), 1000.0, 600.0)
+    p.dom.read_html(ROOT, body, true)
+    p.sheet.width = 1000.0
+    p.sheet.height = 600.0
+    p.sheet.read(USER_SHEET)
+    p.sheet.read("body{margin:0;font:16px/20px sans-serif} $css")
+    p.arrange()
+    p
+}
+
+/// The rectangle of what `selector` finds, as `x,y w*h`.
+priv fn at(p: Site, selector: str) -> str {
+    let found = p.dom.select(ROOT, selector, true) catch { _ => return "bad selector" }
+    if found.is_empty() { return "none" }
+    let .Some((x, y, w, h)) = p.rect_of(found[0]) else { return "hidden" }
+    "${whole(x)},${whole(y)} ${whole(w)}*${whole(h)}"
+}
+priv fn whole(v: f32) -> i32 { std.f32.round(v).to_i32() }
+
+/// One page and what `selector` gives on it.
+priv fn one(css: str, body: str, selector: str) -> str needs { std.sys.Fs } {
+    let p = arranged(css, body)
+    let out = at(p, selector)
+    p.close()
+    out
+}
+
+test "blocks and margins" {
+    provide { std.sys.SystemFs } {
+        assert one("p{margin:10px 0}", "<p>a<p id=b>b", "#b") == "0,40 1000*20"
+        assert one("div{margin-top:30px} p{margin-top:10px}", "<div><p id=b>b</div>", "#b") == "0,30 1000*20"
+        assert one("#b{width:300px;margin:0 auto;padding:10px;border:5px solid}", "<div id=b>b</div>", "#b") == "335,0 330*50"
+        assert one("*{box-sizing:border-box} #b{width:50%;padding:10px;height:100px}", "<div id=b>b</div>", "#b") == "0,0 500*100"
+        assert one("#a{height:200px} #b{height:50%}", "<div id=a><div id=b></div></div>", "#b") == "0,0 1000*100"
+        assert one("#b{width:200px;aspect-ratio:2/1}", "<div id=b></div>", "#b") == "0,0 200*100"
+        assert one("div{height:0;margin:20px 0}", "<div></div><p id=b style='margin:0'>x", "#b") == "0,20 1000*20"
+    }
+}
+
+test "lines, words and floats" {
+    provide { std.sys.SystemFs } {
+        assert one("#b{width:60px}", "<div id=b>aaaa bbbb cccc dddd</div>", "#b") == "0,0 60*80"
+        assert one("#b{width:60px;white-space:nowrap}", "<div id=b>aaaa bbbb cccc dddd</div>", "#b") == "0,0 60*20"
+        assert one("#a{float:left;width:100px;height:50px} #b{overflow:hidden}", "<div id=a></div><div id=b>x</div>", "#b") == "100,0 900*20"
+        assert one("#a{float:right;width:100px;height:50px} #b{clear:both}", "<div id=a></div><div id=b>x</div>", "#a") == "900,0 100*50"
+        assert one("#a{float:right;width:100px;height:50px} #b{clear:both}", "<div id=a></div><div id=b>x</div>", "#b") == "0,50 1000*20"
+        assert one("i{display:inline-block;width:40px;height:30px;vertical-align:top}", "<i></i><i id=b></i>", "#b") == "40,0 40*30"
+        assert one("div{text-align:center} i{display:inline-block;width:100px;height:30px}", "<div><i id=b></i></div>", "#b") == "450,0 100*30"
+        assert one("a{padding:0}", "<div>x <a id=b><p style='margin:0'>big</p></a></div>", "#b") == "0,20 1000*20"
+    }
+}
+
+test "flex" {
+    provide { std.sys.SystemFs } {
+        assert one("#f{display:flex} .g{flex:1}", "<div id=f><div style='width:100px'>a</div><div class=g id=b>b</div><div class=g>c</div></div>", "#b") == "100,0 450*20"
+        assert one("#f{display:flex;justify-content:space-between;align-items:center;height:100px} i{width:50px;height:20px}", "<div id=f><i></i><i></i><i id=b></i></div>", "#b") == "950,40 50*20"
+        assert one("#f{display:flex;flex-direction:column;min-height:100vh} main{flex:1}", "<div id=f><header>a</header><main>b</main><footer id=b>c</footer></div>", "#b") == "0,580 1000*20"
+        assert one("#f{display:flex;flex-wrap:wrap;gap:10px} i{width:400px;height:20px}", "<div id=f><i></i><i></i><i id=b></i></div>", "#b") == "0,30 400*20"
+        assert one("#f{display:flex} #b{margin-left:auto;width:100px}", "<div id=f><i>x</i><i id=b>b</i></div>", "#b") == "900,0 100*20"
+        assert one("#f{display:flex;width:300px} i{width:200px;flex-shrink:1}", "<div id=f><i></i><i id=b></i></div>", "#b") == "150,0 150*0"
+    }
+}
+
+test "grid" {
+    provide { std.sys.SystemFs } {
+        assert one("#g{display:grid;grid-template-columns:200px 1fr 1fr;gap:20px}", "<div id=g><i>a</i><i>b</i><i>c</i><i>d</i><i id=b>e</i></div>", "#b") == "220,40 380*20"
+        assert one("#g{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr))}", "<div id=g><i>a</i><i>b</i><i>c</i><i>d</i><i id=b>e</i></div>", "#b") == "0,20 250*20"
+        assert one("#g{display:grid;grid-template:'a a' 'b c' / 100px 1fr} #b{grid-area:c} i{grid-area:a} u{grid-area:b}", "<div id=g><b id=b>c</b><u>b</u><i>a</i></div>", "#b") == "100,20 900*20"
+        assert one("#g{display:grid;grid-template-columns:repeat(4,1fr)} #b{grid-column:2 / span 2}", "<div id=g><i id=b>a</i></div>", "#b") == "250,0 500*20"
+        assert one("#g{display:grid;place-items:center;height:100px} #b{width:20px;height:20px}", "<div id=g><i id=b></i></div>", "#b") == "490,40 20*20"
+    }
+}
+
+test "tables" {
+    provide { std.sys.SystemFs } {
+        let page = "<table><tr><td style='width:100px;height:30px'>a</td><td style='width:50px'>b</td></tr><tr><td colspan=2 id=b>c</td></tr></table>"
+        assert one("td{padding:0} table{border-spacing:0}", page, "#b") == "0,30 150*20"
+        assert one("td{padding:0} table{border-spacing:0;width:600px}", page, "#b") == "0,30 600*20"
+    }
+}
+
+test "placed boxes" {
+    provide { std.sys.SystemFs } {
+        assert one("#a{position:relative;margin:50px;height:100px} #b{position:absolute;right:10px;bottom:0;width:20px;height:20px}", "<div id=a><i id=b></i></div>", "#b") == "920,130 20*20"
+        assert one("#b{position:absolute;inset:0;margin:auto;width:100px;height:100px}", "<i id=b></i>", "#b") == "450,250 100*100"
+        assert one("#b{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:100px;height:100px}", "<i id=b></i>", "#b") == "450,250 100*100"
+        assert one("#b{position:relative;top:5px;left:7px}", "<div id=b>x</div>", "#b") == "7,5 1000*20"
+        assert one("#b{position:fixed;bottom:0;width:100%}", "<div id=b>x</div>", "#b") == "0,580 1000*20"
+    }
+}

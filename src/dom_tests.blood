@@ -1,0 +1,43 @@
+namespace capillary
+
+priv fn round(source: str) -> str {
+    let d = Dom.new()
+    d.read_html(ROOT, source, true)
+    let out = std.bytes.Bytes.new()
+    d.write_html(d.find(ROOT, "body"), false, mut out)
+    out.into_str_lossy()
+}
+
+test "a page always has a head and a body" {
+    let d = Dom.new()
+    d.read_html(ROOT, "<!doctype html><title>x</title><link rel=a><p class=b>hi", true)
+    let out = std.bytes.Bytes.new()
+    d.write_html(ROOT, false, mut out)
+    assert out.into_str_lossy() == "<html><head><title>x</title><link rel=\"a\"></head><body><p class=\"b\">hi</p></body></html>"
+}
+
+test "end tags may be left out" {
+    assert round("<ul><li>a<li>b<ul><li>c</ul></ul>") == "<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>"
+    assert round("<p>a<div>b</div>c") == "<p>a</p><div>b</div>c"
+    assert round("<table><tr><td>1<td>2<tr><td>3</table>x") == "<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table>x"
+    assert round("<b>a</i></b>c</div>") == "<b>a</b>c"
+}
+
+test "scripts, SVG and templates keep what they hold" {
+    assert round("<i></i><script>if(a<b)'</p>'</script><svg viewBox='0 0 1 1'><path d='x'/><linearGradient id=a></linearGradient></svg><i>x</i>")
+        == "<i></i><script>if(a<b)'</p>'</script><svg viewBox=\"0 0 1 1\"><path d=\"x\"></path><linearGradient id=\"a\"></linearGradient></svg><i>x</i>"
+    let d = Dom.new()
+    d.read_html(ROOT, "<template><b>x</b></template>y", true)
+    assert d.words(ROOT) == "y"
+}
+
+test "nodes move, copy and never form a circle" {
+    let d = Dom.new()
+    d.read_html(ROOT, "<div id=a><b>1</b><i>2</i></div>", true)
+    let (a, b, i) = (d.find(ROOT, "div"), d.find(ROOT, "b"), d.find(ROOT, "i"))
+    assert d.insert(a, i, b) && d.words(a) == "21"
+    assert !d.insert(b, a, 0)
+    let c = d.duplicate(a, true)
+    d.set_words(b, "9")
+    assert d.words(a) == "29" && d.words(c) == "21"
+}

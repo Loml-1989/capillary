@@ -1,0 +1,456 @@
+/// What a page's scripts can ask for. They only see numbers for nodes, and get text back.
+namespace capillary
+
+pub extern service Js {
+    fn open(raw: u64, limit: u64) -> i32 = "cap_js_open"
+    fn close() = "cap_js_close"
+    fn run(source: [u8], name: [u8], module: i32, limit_ms: i32) -> i32 = "cap_js_run"
+    fn call(what: i32, a: i64, b: i64, s: [u8], limit_ms: i32) -> f64 = "cap_js_call"
+    fn bytes() -> u64 = "cap_js_bytes"
+    fn gc() = "cap_js_gc"
+}
+
+extern service Back { fn give(s: [u8]) = "cap_ret" }
+
+/// Answers that are no number.
+priv const NULL: i64 = std.i64.MIN
+priv const GIVEN: i64 = std.i64.MIN + 1
+
+/// How many nodes a page may make, so that a script that never stops can't take all memory.
+priv const MAX_NODES: u64 = 1_500_000
+
+@export("cap_host") pub fn cap_host(raw: u64, op: i32, a: i64, b: i64, c: i64, s: [u8]) -> i64 {
+    let .Some(t) = std.hot.try_box_take<Tab>(raw) else { return NULL }
+    let r = provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, Back } { t.host(op, a, b, c, s) }
+    if std.hot.try_box_put<Tab>(raw, move t) is .Some(lost) { lost.close() }
+    r
+}
+
+priv fn give(s: str) -> i64 needs { Back } { Back.give(s); GIVEN }
+priv fn give_or_null(s: Option<str>) -> i64 needs { Back } { if s is .Some(v) { give(v) } else { NULL } }
+priv fn yes(b: bool) -> i64 { if b { 1 } else { 0 } }
+priv fn px(v: f32) -> str { "${trimmed(v)}px" }
+
+/// A number with at most two places after the dot.
+priv fn trimmed(v: f32) -> str {
+    let n = std.f64.floor(v.to_f64() * 100.0 + 0.5).to_i64()
+    let (whole, rest) = (n / 100, if n < 0 { 0 - n % 100 } else { n % 100 })
+    let sign = if n < 0 && whole == 0 { "-" } else { "" }
+    if rest == 0 { "$sign$whole" } else if rest % 10 == 0 { "$sign$whole.${rest / 10}" } else if rest < 10 { "$sign$whole.0$rest" } else { "$sign$whole.$rest" }
+}
+
+priv fn cut_two(s: str) -> (str, str) {
+    let at = s.find("\0") ?? s.len()
+    (s[0..at].clone(), s[std.num.min(at + 1, s.len())..s.len()].clone())
+}
+
+priv fn listed(all: Vec<u32>) -> str {
+    let out = ""
+    for n in all { if !out.is_empty() { out.push(",") }; out.push("$n") }
+    out
+}
+
+pub fn Tab.host(mut t: Tab, op: i32, a: i64, b: i64, c: i64, raw: [u8]) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Back } {
+    let n = if a > 0 && a.to_u64() < t.site.dom.nodes.len() { a.to_u32() } else { 0u32 }
+    let m = if b > 0 && b.to_u64() < t.site.dom.nodes.len() { b.to_u32() } else { 0u32 }
+    let at = n.to_u64()
+    // The ones that a page asks for all the time come first.
+    match op {
+        12 => return t.nav(n, b),
+        4 => { let s = std.text.from_utf8_lossy(raw); if t.site.dom.attr(n, s) is .Some(v) { return give(v.to_owned()) }; return NULL },
+        13 => return give(t.site.dom.nodes[at].text.clone()),
+        33 => return (std.sys.Clock.now() / 1000).to_i64(),
+        _ => {},
+    }
+    let s = std.text.from_utf8_lossy(raw)
+    match op {
+        1 => {
+            if t.site.dom.nodes.len() > MAX_NODES { return 0 }
+            if a == 9 {
+                let d = t.site.dom.add(DOCUMENT, "")
+                t.site.dom.read_html(d, s, true)
+                t.calm_scripts(d)
+                return d.to_i64()
+            }
+            let made = t.site.dom.add(std.num.clamp(a, 0, 11).to_u8(), s)
+            if s == "template" && a == 1 { let f = t.site.dom.add(FRAGMENT, ""); t.site.dom.contents.insert(made, f) }
+            made.to_i64()
+        },
+        2 => { let before = if c > 0 && c.to_u64() < t.site.dom.nodes.len() { c.to_u32() } else { 0u32 }; if n == 0 || m == 0 { return 0 }; yes(t.site.dom.insert(n, m, before)) },
+        3 => { if n > ROOT { t.site.dom.detach(n) }; 0 },
+        5 => {
+            let (name, value) = cut_two(s)
+            if n == 0 || t.site.dom.nodes[at].kind != ELEMENT { return 0 }
+            if t.site.dom.attr(n, name) is .Some(old) { if old == value { return 0 } }
+            t.site.dom.set_attr(n, name, value)
+            if (name == "src" || name == "srcset") && t.site.dom.is(n, "img") && !t.site.dom.is_in(n, ROOT) { t.fetch_loose(n, value) }
+            0
+        },
+        6 => { if t.site.dom.attr(n, s) is .Some(_) { t.site.dom.remove_attr(n, s) }; 0 },
+        7 => { let out = ""; for x in t.site.dom.nodes[at].attrs { if !out.is_empty() { out.push("\0") }; out.push(x.name) }; give(out) },
+        8 => { if b == 1 { t.freshen(true); give(t.inner_text(n)) } else { give(t.site.dom.words(n)) } },
+        9 => { t.site.dom.set_words(n, s); 0 },
+        10 => give(t.site.dom.nodes[at].text.clone()),
+        11 => { if n != 0 && t.site.dom.nodes[at].text != s { t.site.dom.nodes[at].text = s; t.site.dom.version += 1 }; 0 },
+        14 => {
+            if b == 2 { return t.site.dom.by_id(n, s).to_i64() }
+            if s == "*" && b == 1 { let all: Vec<u32> = []; let i = t.site.dom.after(n, n); while i != 0 { if t.site.dom.is_element(i) { all.push(i) }; i = t.site.dom.after(i, n) }; return give(listed(all)) }
+            let found = t.site.dom.select(n, s, b == 0) catch { BadSelector { .. } => return NULL }
+            give(listed(found))
+        },
+        15 => { let r = t.site.dom.fits_text(n, s) catch { BadSelector { .. } => return NULL }; yes(r) },
+        16 => { let i = n; while i > 0 && t.site.dom.is_element(i) { if t.site.dom.fits_text(i, s) catch { BadSelector { .. } => return NULL } { return i.to_i64() }; i = t.site.dom.parent(i) }; 0 },
+        17 => { let out = std.bytes.Bytes.new(); t.site.dom.write_html(n, b == 1, mut out); give(out.into_str_lossy()) },
+        18 => {
+            let into = t.site.dom.contents.lookup(n) ?? n
+            t.site.dom.clear(into)
+            if t.site.dom.nodes.len() > MAX_NODES { return 0 }
+            t.site.dom.read_html(into, s, false)
+            t.calm_scripts(into)
+            0
+        },
+        19 => t.site.dom.duplicate(n, b != 0).to_i64(),
+        20 => { t.freshen(true); let .Some((x, y, w, h)) = t.site.rect_of(n) else { return NULL }; give("${trimmed(x)},${trimmed(y - t.site.scroll)},${trimmed(w)},${trimmed(h)}") },
+        21 => { t.freshen(true); give(t.computed(n, b, s)) },
+        22 => give(t.site.dom.value_of(n)),
+        23 => { if n != 0 && t.site.dom.value_of(n) != s { t.site.dom.version += 1; t.site.dom.values.insert(n, s) } else if n != 0 { t.site.dom.values.insert(n, s) }; 0 },
+        24 => { if b < 0 { return yes(t.is_on(n)) }; if n != 0 { t.site.dom.tick(n, b == 1) }; 0 },
+        25 => {
+            if n == 0 { if c == 2 { t.show_id(s) } else { t.freshen(true); t.scroll_to(b.to_f32()) } } else if c == 1 { t.freshen(true); t.show_node(n, true) } else if t.is_top(n) { t.freshen(true); t.scroll_to(b.to_f32()) } else { t.scroll_node(n, b.to_f32()) }
+            0
+        },
+        26 => { if a == 0 { return t.site.dom.focus.to_i64() }; if t.site.dom.focus != m { t.site.dom.focus = m; t.site.dom.version += 1 }; 0 },
+        27 => { t.ask_for_page(a, s); 0 },
+        28 => {
+            if a == 4 { if t.apart { let _ = t.go_back() } } else if a == 3 { t.go_back() } else if is_web(s) || s.starts_with("about:") { t.go(s, "GET", "", if a == 2 { REPLACE } else if a == 1 || t.ready < 2 { REPLACE } else { PUSH }) }
+            0
+        },
+        29 => give(match a { 0 => t.base, 1 => "", 2 => t.url, _ => ENGINE_AGENT }),
+        30 => {
+            let .Some(p) = parts_of(t.url) else { return give("") }
+            if a == 1 { if !s.ascii_lower_str().contains("httponly") { t.keep_cookie(p, s) }; return 0 }
+            let out = ""
+            for k in t.jar.matching_cookies(p.host, p.path, p.scheme == "https", now_s()) { if !k.http_only { if !out.is_empty() { out.push("; ") }; out.push("${k.name}=${k.value}") } }
+            give(out)
+        },
+        31 => {
+            if a == 1 {
+                let (base, href) = cut_two(s)
+                let .Some(whole) = join_url(base, href) else { return NULL }
+                s = whole
+                let .Some(p) = parts_of(s) else {
+                    let colon = scheme_end(s)
+                    if colon == 0 { return NULL }
+                    return give("${s[0..colon + 1]}\0\0\0\0\0${s[colon + 1..s.len()]}\0\0")
+                }
+                return give("${p.scheme}:\0${p.user}\0${p.password}\0${p.host}\0${p.port}\0${p.path}\0${p.query}\0${p.hash}")
+            }
+            let (base, href) = cut_two(s)
+            if a != 2 { return give_or_null(join_url(base, href)) }
+            // Scripts give the number of their address, modules the address itself.
+            let from = t.bases.len()
+            if !base.is_empty() && base.byte(0) >= '0' && base.byte(0) <= '9' { from = std.num.parse_u64(base) catch { _ => from } }
+            give_or_null(if from < t.bases.len() { t.module_url(t.bases[from], href) } else { t.module_url(base, href) })
+        },
+        32 => { match a { 3 => t.dialog = s, 4 => t.said = s, _ => t.note(s) }; 0 },
+        34 => { let out = ""; for v in std.sys.Random.bytes(std.num.clamp(a, 0, 65536).to_u64()) catch { _ => return NULL } { if !out.is_empty() { out.push(",") }; out.push("$v") }; give(out) },
+        35 => t.measure(n, b),
+        36 => { t.freshen(true); t.site.hit(a.to_f32(), b.to_f32() + t.site.scroll).to_i64() },
+        37 => t.compare(n, m),
+        38 => { t.url = s; t.base = if t.site.dom.find(ROOT, "base") == 0 { t.url.clone() } else { t.base.clone() }; t.changed = t.now; 0 },
+        39 => { let l = Sheet {}; let out: Vec<Decl> = []; l.read_decls(s, mut out); yes(!out.is_empty()) },
+        40 => { t.extra.insert(n, s); t.css_dirty = true; t.css_whole = true; t.site.dom.version += 1; 0 },
+        41 => {
+            if a == 1 { return yes(media_holds(s, t.site.width, t.site.height)) }
+            let .Some(k) = t.modules.remove(s) else { return NULL }
+            let text = std.mem.take(mut k.text)
+            let state = k.state
+            t.modules.insert(s, k)
+            if state != 1 { return NULL }
+            give(text)
+        },
+        42 => { t.site.dom.set_shadow(n, m); 0 },
+        // Sheets that scripts make, which many shadows can share.
+        57 => { if a > 0 && a.to_u64() <= t.made_sheets.len() { t.made_sheets[a.to_u64() - 1] = s; t.css_dirty = true; t.css_whole = true; t.site.dom.version += 1; a } else { t.made_sheets.push(s); t.made_sheets.len().to_i64() } },
+        58 => { let l: Vec<u32> = []; for k in split_plain(s, ",") { if !k.is_empty() { l.push((std.num.parse_u64(k) catch { _ => 0 }).to_u32()) } }; t.adopted.insert(n, l); if n == ROOT { t.css_dirty = true }; t.site.dom.version += 1; 0 },
+        56 => t.site.dom.by_id(ROOT, s).to_i64(),
+        54 => (t.site.dom.shadows.lookup(n) ?? 0).to_i64(),
+        59 => { if t.shown && t.now.saturating_sub(t.touched) < 5_000_000_000 && s.len() < 1_000_000 { t.hand.copy = [s]; 1 } else { 0 } },
+        60 => {
+            let v = t.site.dom.value_of(n)
+            if b == 2 {
+                let (from, to) = cut_two(s)
+                t.put_caret(n, utf16_byte(v, std.num.parse_u64(from) catch { _ => 0 }), utf16_byte(v, std.num.parse_u64(to) catch { _ => 0 }))
+                return 0
+            }
+            let (x, y) = t.site.dom.caret_span(n, v)
+            let at = if b == 0 { std.num.min(x, y) } else { std.num.max(x, y) }
+            // Scripts count in halves of UTF-16.
+            let count: i64 = 0
+            for c in v[0..at].chars() { count += if c >= 0x10000 { 2 } else { 1 } }
+            count
+        },
+        55 => { let all: Vec<u32> = []; let i = t.site.dom.after_deep(ROOT); while i != 0 { if t.site.dom.is(i, s) { all.push(i) }; i = t.site.dom.after_deep(i) }; give(listed(all)) },
+        43 => { if b == 1 { t.act(n) } else { t.undo_click() }; 0 },
+        44 => { t.send_form(n, m); 0 },
+        45 => { t.reset_form(n); 0 },
+        46 => {
+            let i = t.site.pictures.lookup(n) ?? 0
+            if i == 0 { return if b == 2 { 1 } else { 0 } }
+            let k = t.site.assets[i.to_u64() - 1]
+            match b { 0 => k.w.to_i64(), 1 => k.h.to_i64(), _ => yes(k.state >= 2) }
+        },
+        47 => { t.watching = true; 0 },
+        49 => { t.want_module(s); t.imports.push((a, s)); 0 },
+        50 => { t.before_click(n); 0 },
+        51 => { t.clicky.insert(n, true); 0 },
+        52 => { let out = ""; if t.stores.get_view("$a ${origin_of(t.url)}") is .Some(l) { for (k, v) in l { if !out.is_empty() { out.push("\0") }; out.push("$k\0$v") } }; give(out) },
+        53 => { t.store(a, b, s); 0 },
+        _ => 0,
+    }
+}
+
+/// Scripts that come in as HTML text don't run.
+pub fn Tab.calm_scripts(mut t: Tab, top: u32) {
+    let i = t.site.dom.after(top, top)
+    while i != 0 { if t.site.dom.is(i, "script") { t.met.insert(i, true) }; i = t.site.dom.after(i, top) }
+}
+
+pub fn Tab.is_top(t: Tab, n: u32) -> bool { n == ROOT || t.site.dom.is(n, "html") || t.site.dom.is(n, "body") }
+
+pub fn Tab.is_on(t: Tab, n: u32) -> bool {
+    if n == 0 { return false }
+    if !t.site.dom.is(n, "option") { return t.site.dom.is_ticked(n) }
+    let s = t.site.dom.parent(n)
+    while s != 0 && !t.site.dom.is(s, "select") { s = t.site.dom.parent(s) }
+    if s != 0 && t.site.dom.attr(s, "multiple") is .None { t.site.dom.chosen_option(s) == n } else { t.site.dom.is_ticked(n) }
+}
+
+pub fn Tab.nav(t: Tab, n: u32, which: i64) -> i64 {
+    if n == 0 { return 0 }
+    let k = t.site.dom.nodes[n.to_u64()]
+    let i = match which {
+        0 => k.parent, 1 => k.first, 2 => k.last, 3 => k.prev, 4 => k.next,
+        5 => { let i = k.first; while i != 0 && !t.site.dom.is_element(i) { i = t.site.dom.nodes[i.to_u64()].next }; i },
+        6 => { let i = k.last; while i != 0 && !t.site.dom.is_element(i) { i = t.site.dom.nodes[i.to_u64()].prev }; i },
+        7 => { let i = k.prev; while i != 0 && !t.site.dom.is_element(i) { i = t.site.dom.nodes[i.to_u64()].prev }; i },
+        8 => { let i = k.next; while i != 0 && !t.site.dom.is_element(i) { i = t.site.dom.nodes[i.to_u64()].next }; i },
+        9 => return k.kind.to_i64(),
+        10 => return yes(t.site.dom.is_under(n, ROOT)),
+        11 => { let sum: i64 = 0; let i = k.first; while i != 0 { if t.site.dom.is_element(i) { sum += 1 }; i = t.site.dom.nodes[i.to_u64()].next }; return sum },
+        12 => t.site.dom.contents.lookup(n) ?? 0,
+        _ => 0u32,
+    }
+    i.to_i64()
+}
+
+pub fn Tab.compare(t: Tab, n: u32, m: u32) -> i64 {
+    if n == m || n == 0 || m == 0 { return 0 }
+    if t.site.dom.is_in(m, n) { return 1 | 4 }
+    if t.site.dom.is_in(n, m) { return 2 | 8 }
+    let up: Vec<u32> = []
+    let i = n
+    while i != 0 { up.push(i); i = t.site.dom.parent(i) }
+    let below = m
+    let j = t.site.dom.parent(m)
+    while j != 0 {
+        for k in 1..up.len() {
+            if up[k] == j {
+                let s = t.site.dom.nodes[up[k - 1].to_u64()].next
+                while s != 0 { if s == below { return 4 }; s = t.site.dom.nodes[s.to_u64()].next }
+                return 8
+            }
+        }
+        below = j
+        j = t.site.dom.parent(j)
+    }
+    32
+}
+
+pub fn Tab.measure(mut t: Tab, n: u32, which: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    if n == 0 { return match which { 0 => t.site.width.to_i64(), 1 => t.site.height.to_i64(), 3 => (t.site.scale * 1000.0 + 0.5).to_i64(), _ => t.site.scroll.to_i64() } }
+    if which == 10 { return if t.is_top(n) { t.site.scroll.to_i64() } else { (t.site.dom.scrolls.lookup(n) ?? 0.0).to_i64() } }
+    t.freshen(true)
+    let top = t.site.dom.is(n, "html")
+    if top { match which { 0 | 2 => return t.site.width.to_i64(), 1 => return t.site.height.to_i64(), 3 => return t.site.long.to_i64(), _ => {} } }
+    if which == 3 && t.site.dom.is(n, "body") { return t.site.long.to_i64() }
+    let .Some((x, y, w, h)) = t.site.rect_of(n) else { return 0 }
+    let b = t.site.box_of[n.to_u64()]
+    let e = t.site.edges(b, t.site.boxes[b.to_u64()].around)
+    match which {
+        0 | 2 => nearest(w - e.border[1] - e.border[3]),
+        1 => nearest(h - e.border[0] - e.border[2]),
+        3 => nearest(std.num.max(t.site.scroll_heights.lookup(b) ?? 0.0, h - e.border[0] - e.border[2])),
+        4 => nearest(w),
+        5 => nearest(h),
+        8 => nearest(e.border[3]),
+        9 => nearest(e.border[0]),
+        _ => {
+            let up = t.site.dom.parent(n)
+            while up > ROOT && !t.site.dom.is(up, "body") {
+                if t.site.styles.list[t.site.styles.of[up.to_u64()].to_u64()].position != .Static || t.site.dom.is(up, "td") || t.site.dom.is(up, "table") { break }
+                up = t.site.dom.parent(up)
+            }
+            if which == 11 { return up.to_i64() }
+            let (ux, uy, _, _) = t.site.rect_of(up) ?? (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+            nearest(if which == 6 { x - ux } else { y - uy })
+        },
+    }
+}
+
+/// The text of an element the way it shows, with lines where blocks begin and end.
+pub fn Tab.inner_text(t: Tab, top: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap: u64 = 0
+    let space = false
+    t.push_inner(top, mut out, mut gap, mut space, 0)
+    out.into_str_lossy()
+}
+
+pub fn Tab.push_inner(t: Tab, n: u32, mut out: std.bytes.Bytes, mut lines: u64, mut space: bool, depth: u64) {
+    let k = t.site.dom.nodes[n.to_u64()]
+    if k.kind == TEXT {
+        let s = if n.to_u64() < t.site.styles.of.len() { t.site.styles.of[n.to_u64()] } else { 0u32 }
+        let keep = s != 0 && (match t.site.styles.list[s.to_u64()].space { .Pre | .PreWrap | .PreLine => true, _ => false })
+        let b: [u8] = k.text
+        for c in b {
+            if c <= ' ' && !keep { space = true; continue }
+            if lines > 0 { if out.len() > 0 { for _ in 0..lines { out.push_byte('\n') } }; lines = 0; space = false }
+            if space { if out.len() > 0 { out.push_byte(' ') }; space = false }
+            out.push_byte(c)
+        }
+        return
+    }
+    if k.kind != ELEMENT && k.kind != DOCUMENT && k.kind != FRAGMENT || depth > 300 { return }
+    if k.text == "br" { lines += 1; return }
+    let block = false
+    if k.kind == ELEMENT && n.to_u64() < t.site.styles.of.len() {
+        let s = t.site.styles.of[n.to_u64()]
+        if s != 0 {
+            let d = t.site.styles.list[s.to_u64()].display
+            if d == .None && depth > 0 { return }
+            block = d == .Block || d == .Flex || d == .Grid || d == .ListItem || d == .Table || d == .Row
+        }
+    }
+    if block { lines = std.num.max(lines, 1) }
+    let c = k.first
+    while c != 0 { t.push_inner(c, mut out, mut lines, mut space, depth + 1); c = t.site.dom.nodes[c.to_u64()].next }
+    if block { lines = std.num.max(lines, if k.text == "p" { 2u64 } else { 1 }) }
+}
+
+priv fn nearest(v: f32) -> i64 { std.f32.floor(v + 0.5).to_i64() }
+
+priv fn color_text(c: u32) -> str {
+    let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255)
+    if a == 255 { "rgb($r, $g, $b)" } else { "rgba($r, $g, $b, ${trimmed(a.to_f32() / 255.0)})" }
+}
+
+/// What a style works out to, for the properties that pages ask about.
+pub fn Tab.computed(t: Tab, n: u32, pseudo: i64, name: str) -> str {
+    if n.to_u64() >= t.site.styles.of.len() { return "" }
+    let id = if pseudo == 1 { t.site.styles.before.lookup(n) ?? 0 } else if pseudo == 2 { t.site.styles.after.lookup(n) ?? 0 } else { t.site.styles.of[n.to_u64()] }
+    if id == 0 { return if name == "display" { "none" } else { "" } }
+    let st = t.site.styles.list[id.to_u64()]
+    if name.starts_with("--") { if t.site.sheet.numbers.lookup(name) is .Some(k) { return t.site.styles.variable(t.site.sheet, st.vars, k) ?? "" }; return "" }
+    let rect = t.site.rect_of(n) ?? (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let b = if n.to_u64() < t.site.box_of.len() { t.site.box_of[n.to_u64()] } else { 0u32 }
+    let e = if b != 0 { t.site.edges(b, t.site.boxes[b.to_u64()].around) } else { Edges { margin: [0.0, 0.0, 0.0, 0.0], border: [0.0, 0.0, 0.0, 0.0], padding: [0.0, 0.0, 0.0, 0.0] } }
+    let sides = ["top", "right", "bottom", "left"]
+    for i in 0..4u64 {
+        if name == "margin-${sides[i]}" { return px(or_zero(e.margin[i])) }
+        if name == "padding-${sides[i]}" { return px(e.padding[i]) }
+        if name == "border-${sides[i]}-width" { return px(e.border[i]) }
+        if name == sides[i] { let v = t.site.styles.px(st.inset[i], if i % 2 == 0 { t.site.height } else { t.site.width }); return if v == v { px(v) } else { "auto" } }
+    }
+    match name {
+        "display" => match st.display { .None => "none", .Contents => "contents", .Block => "block", .Inline => "inline", .InlineBlock => "inline-block", .Flex => "flex", .InlineFlex => "inline-flex", .Grid => "grid", .InlineGrid => "inline-grid", .Table => "table", .InlineTable => "inline-table", .Row => "table-row", .RowGroup => "table-row-group", .Cell => "table-cell", .Caption => "table-caption", .ListItem => "list-item" },
+        "position" => match st.position { .Static => "static", .Relative => "relative", .Absolute => "absolute", .Fixed => "fixed", .Sticky => "sticky" },
+        "visibility" => if st.visible { "visible" } else { "hidden" },
+        "opacity" => trimmed(st.opacity),
+        "color" => color_text(st.color),
+        "background-color" => color_text(if st.back == CURRENT { st.color } else { st.back }),
+        "font-size" => px(st.size),
+        "font-weight" => if st.bold { "700" } else { "400" },
+        "font-style" => if st.italic { "italic" } else { "normal" },
+        "font-family" => match st.face { .Sans => "sans-serif", .Serif => "serif", .Mono => "monospace" },
+        "line-height" => px(line_height(st)),
+        "width" => if st.border_box { px(rect.2) } else { px(std.num.max(rect.2 - e.across(), 0.0)) },
+        "height" => if st.border_box { px(rect.3) } else { px(std.num.max(rect.3 - e.along(), 0.0)) },
+        "z-index" => if st.has_z { "${st.z}" } else { "auto" },
+        "overflow" | "overflow-y" => match st.flow_y { .Visible => "visible", .Hidden => "hidden", .Scroll => "auto" },
+        "overflow-x" => match st.flow_x { .Visible => "visible", .Hidden => "hidden", .Scroll => "auto" },
+        "float" => if st.float < 0 { "left" } else if st.float > 0 { "right" } else { "none" },
+        "text-align" => match st.text_align { .Center => "center", .End => "right", .Stretch => "justify", _ => "start" },
+        "white-space" => match st.space { .Normal => "normal", .NoWrap => "nowrap", .Pre => "pre", .PreWrap => "pre-wrap", .PreLine => "pre-line" },
+        "flex-direction" => if st.column { "column" } else { "row" },
+        "pointer-events" => if st.no_pointer { "none" } else { "auto" },
+        "box-sizing" => if st.border_box { "border-box" } else { "content-box" },
+        "margin" => px(or_zero(e.margin[0])),
+        "padding" => px(e.padding[0]),
+        "direction" => "ltr",
+        "transform" | "filter" | "animation-name" | "background-image" | "content" | "clip-path" | "perspective" | "will-change" | "contain" | "backdrop-filter" => if name == "will-change" { "auto" } else { "none" },
+        "transition-duration" | "animation-duration" | "transition-delay" | "animation-delay" => "0s",
+        "transition-property" => "all",
+        _ => "",
+    }
+}
+
+/// A picture that a script loads without showing it.
+pub fn Tab.fetch_loose(mut t: Tab, n: u32, src: str) needs { std.sys.Clock } {
+    let .Some(url) = join_url(t.base, src) else { t.tell_node(n, "error"); return }
+    if data_of(url) is .Some(_) { t.tell_node(n, "load"); return }
+    let busy: u64 = 0
+    for l in t.loads.values_view() { if l.want is .Loose { .. } { busy += 1 } }
+    if busy > 20 || !t.fetch(Load { want: .Loose { node: n }, url }) { t.tell_node(n, "error") }
+}
+
+/// A request that a script makes: "method\0address\0headers\0body".
+pub fn Tab.ask_for_page(mut t: Tab, id: i64, s: str) needs { std.sys.Clock } {
+    let (method, rest) = cut_two(s)
+    let (url, rest) = cut_two(rest)
+    let (head, body) = cut_two(rest)
+    if data_of(url) is .Some((kind, bytes)) { t.todo.push(Step.Call { what: 8, a: id, b: 200, s: "$url\0content-type: $kind\0${std.text.from_utf8_lossy(bytes)}", then: .Nothing }); return }
+    let headers: Vec<(str, str)> = []
+    for l in split_plain(head, "\n") { let at = l.find(":") ?? 0; if at > 0 { headers.push((l[0..at].clone(), l[at + 1..l.len()].trim())) } }
+    // A page from outside must not reach into the network at home, even if the agent may.
+    let inside = t.local && parts_of(url) is .Some(p) && !same_host(t.url, url) && looks_local(p.host) && !looks_local((parts_of(t.url) ?? Parts {}).host)
+    if inside || !t.fetch(Load { want: .Call { id }, url: url.clone(), method, headers, body }) { t.note("not allowed: $url"); t.todo.push(Step.Call { what: 8, a: id, b: 0, s: "$url\0\0", then: .Nothing }) }
+}
+
+priv fn same_host(a: str, b: str) -> bool { (parts_of(a) ?? Parts {}).host == (parts_of(b) ?? Parts {}).host }
+priv fn looks_local(host: str) -> bool { host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || !host.contains(".") || http.is_private(host) }
+
+pub fn Tab.go_back(mut t: Tab) -> bool needs { std.sys.Clock } {
+    let url = t.past.pop() catch { NotFound { .. } => return false }
+    if is_web(t.url) { t.future.push(t.url.clone()) }
+    t.go(url, "GET", "", BACK)
+    true
+}
+
+/// Goes where the user came back from.
+pub fn Tab.go_on(mut t: Tab) needs { std.sys.Clock } {
+    let url = t.future.pop() catch { NotFound { .. } => return }
+    t.go(url, "GET", "", FORWARD)
+}
+
+/// Keeps what a site stores, as long as the tab lives.
+pub fn Tab.store(mut t: Tab, kind: i64, how: i64, s: str) {
+    let id = "$kind ${origin_of(t.url)}"
+    let l = t.stores.remove(id) ?? []
+    let (k, v) = cut_two(s)
+    if how == 2 { return }
+    l.retain({ x => x.0 != k })
+    let size: u64 = 0
+    for (a, b) in l { size += a.len() + b.len() }
+    if how == 1 && size + v.len() < 5_000_000 { l.push((k, v)) }
+    t.stores.insert(id, l)
+}
+
+
+/// Which byte of a text a script means that counts in halves of UTF-16.
+priv fn utf16_byte(v: str, at: u64) -> u64 {
+    let (seen, i): (u64, u64) = (0, 0)
+    let b: [u8] = v
+    while i < b.len() && seen < at { let (c, n) = char_at(b, i); i += n; seen += if c >= 0x10000 { 2 } else { 1 } }
+    std.num.min(i, b.len())
+}

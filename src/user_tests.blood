@@ -1,0 +1,28 @@
+namespace capillary
+
+test "keys with what is held" {
+    assert split_key("Ctrl+Shift+ArrowLeft") == ("ArrowLeft", 3)
+    assert split_key("Alt+x") == ("x", 4)
+    assert split_key("+") == ("+", 0)
+    assert split_key("Ctrl++") == ("+", 1)
+}
+
+test "words in a field" {
+    let v = "one, żółw end"
+    assert word_edge(v, 0, true) == 3
+    assert word_edge(v, 3, true) == 12
+    assert word_edge(v, v.len(), false) == 13
+    assert word_edge(v, 4, false) == 0
+}
+
+test "the cursor of a field stays inside its text" {
+    let d = Dom.new()
+    assert d.caret_span(5, "abc") == (3, 3)
+    d.caret_in = 5
+    d.anchor = 1
+    d.caret = 99
+    assert d.caret_span(5, "abc") == (1, 3)
+    // Never inside a letter.
+    d.caret = 1
+    assert d.caret_span(5, "ż") == (0, 0)
+}

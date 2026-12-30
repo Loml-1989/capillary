@@ -1,0 +1,9 @@
+namespace capillary
+
+test "a keyboard's keys, by name and by number" {
+    let map = "xkb_keymap { xkb_keycodes { minimum = 8; <K1> = 9; <K2> = 36; <K3> = 40; }; xkb_symbols { key <K1> { [ a, A ] }; key <K2> { [ 0xff0d ] }; key <K3> { [ 0x64, 0x44, 0x1000119, 0xffb5 ] }; }; };"
+    let keys = read_keymap(map)
+    assert (keys.lookup(9) ?? []) == ["a", "A"]
+    assert (keys.lookup(36) ?? []) == ["Enter"]
+    assert (keys.lookup(40) ?? []) == ["d", "D", "ę", "5"]
+}

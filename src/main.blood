@@ -1,0 +1,111 @@
+/// `capillary`: a tiny browser for AI agents, as an MCP server or on the command line.
+namespace capillary
+
+priv const USAGE: str = """
+capillary: a tiny browser for AI agents
+
+  capillary mcp        serve an agent over the Model Context Protocol
+  capillary ADDRESS    print a page
+  capillary sh         read commands from standard input, one on each line:
+                       open ADDRESS, click N, fill N TEXT, enter N TEXT,
+                       read OFFSET, find TEXT, links [TEXT], back,
+                       window, close, look, tap X Y, type TEXT, key NAME, scroll N
+
+  capillary cookies    show or choose which cookies it uses:
+      none                 none, and those it gets are forgotten (the usual)
+      own                  its own: logins made in Capillary are kept
+      BROWSER SITE...      those that a browser has for these sites, or for "all";
+                           BROWSER:PROFILE for a profile that is not the usual one
+      file PATH SITE...    those in a cookies.txt
+      forget               delete its own
+  capillary login SITE   open a window to log in, and keep the login
+
+  --local              also allow addresses on this computer and its network
+  --version            print the version
+"""
+
+/// Reads a command as it is typed, such as `fill 3 blue cats`.
+pub fn typed_command(line: str) -> Command {
+    let t = line.trim()
+    let at = t.find(" ") ?? t.len()
+    let name = t[0..at].clone()
+    let rest = t[at..t.len()].trim()
+    match name {
+        "close" => return Command { name: "window", open: false },
+        "key" => return Command { name: "type", key: rest },
+        "scroll" => return Command { name, y: std.num.parse_i64(rest) catch { _ => 0 } },
+        "tap" => {
+            let gap = rest.find(" ") ?? rest.len()
+            return Command {
+                name,
+                x: std.num.parse_i64(rest[0..gap]) catch { _ => 0 },
+                y: std.num.parse_i64(rest[gap..rest.len()].trim()) catch { _ => 0 },
+            }
+        },
+        _ => {},
+    }
+    if name != "click" && name != "read" && name != "fill" && name != "enter" { return Command { name, text: rest } }
+    let cut = rest.find(" ") ?? rest.len()
+    let number = std.num.parse_u64(rest[0..cut]) catch { _ => 0 }
+    let enter = name == "enter"
+    Command { name: if enter { "fill" } else { name }, number, text: rest[cut..rest.len()].trim(), enter }
+}
+
+priv fn shell(mut b: Browser) needs { Vault, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let lines = Lines {}
+    while lines.next()? is .Some(line) {
+        let text = std.text.from_utf8_lossy(line)
+        if text.trim().is_empty() { continue }
+        let said = b.obey(typed_command(text)) catch { Trouble { why } => Reply { text: "error: $why" } }
+        std.sys.Stdio.write_out("${said.text}\n\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let local = false
+    let what = ""
+    let rest: Vec<str> = []
+    for a in std.os.args() {
+        match a {
+            "--local" => local = true,
+            "--version" => what = "--version",
+            _ => if what == "cookies" || (what == "login" && rest.is_empty() && !a.starts_with("-")) { rest.push(a.clone()) } else if what.is_empty() && !a.starts_with("-") { what = a.clone() } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            },
+        }
+    }
+    if what == "tab" {
+        // The engine, which the browser starts as a process of its own.
+        let how = http.ClientReactorConfig { allow_http: true, allow_private_ips: local, max_conns_per_host: 6 }
+        return provide { std.tasks.PoolTasks, http.DnsLookup } {
+            provide { http.Client.Reactor(how), Js, Sys, Desk } { run_engine(local) catch { std.sys.IoError { .. } => 1u8 } }
+        }
+    }
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: local }
+    provide { http.DnsLookup, http.ClientFetch(policy), Vault } {
+        try {
+            if what.is_empty() { std.sys.Stdio.write_out(USAGE)?; return 0 }
+            if what == "--version" { std.sys.Stdio.write_out("capillary $VERSION\n")?; return 0 }
+            if what == "cookies" || what == "login" {
+                if what == "login" && rest.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+                let said = (if what == "cookies" { cookie_command(rest)? } else { login(rest[0], local)? }) catch { Trouble { why } => { std.sys.Stdio.eprintln("capillary: $why"); return 1 }, e => fail e }
+                std.sys.Stdio.write_out("$said\n")?
+                return 0
+            }
+            let b = Browser.new(local)?
+            defer b.close()
+            match what {
+                "mcp" => serve(mut b)?,
+                "sh" => shell(mut b)?,
+                _ => {
+                    let page = b.open(what) catch { Trouble { why } => { std.sys.Stdio.eprintln("capillary: $why"); return 1 } }
+                    std.sys.Stdio.write_out("$page\n")?
+                },
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("capillary: ${kind.message()}"); 1 },
+        }
+    }
+}

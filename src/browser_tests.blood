@@ -1,0 +1,19 @@
+namespace capillary
+
+test "commands as they are typed" {
+    let c = typed_command("  fill 3 blue  cats ")
+    assert c.name == "fill" && c.number == 3 && c.text == "blue  cats" && !c.enter
+    let e = typed_command("enter 4 x")
+    assert e.name == "fill" && e.number == 4 && e.text == "x" && e.enter
+    assert typed_command("find 12 monkeys").text == "12 monkeys"
+    assert typed_command("back").name == "back"
+}
+
+test "links are cleaned before use" {
+    assert clean_link(" /a b\n/c`d\\e ") == "/a%20b/c%60d%5Ce"
+}
+
+test "a form sends what is chosen and only the pressed button" {
+    let p = read_page("<form><input name=q value='a b&c'><input type=checkbox name=no><input type=checkbox name=yes checked><input type=hidden name=h value=1><input name=''><button name=x value=1>X</button><button name=y value=2>Y</button></form><input name=outside>")
+    assert form_data(p, 0, 6) == "q=a%20b%26c&yes=on&h=1&y=2"
+}

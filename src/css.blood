@@ -1,0 +1,964 @@
+/// Style sheets: which rules there are and which elements they are for.
+///
+/// Names are kept once and stand as numbers in the rules, so a rule takes a few dozen bytes. Rules
+/// that can never matter here, such as those for print, are dropped while reading.
+namespace capillary
+
+@derive(Copy, Eq)
+pub enum Prop {
+    Unknown, Var, All, Color, Background, BackgroundColor, BackgroundImage, BackgroundSize, BackgroundPosition, BackgroundRepeat, Display, Position, Float, Clear, Visibility, Opacity,
+    Overflow, OverflowX, OverflowY, BoxSizing, WhiteSpace, TextAlign, TextTransform, TextDecoration, TextOverflow, ListStyle, VerticalAlign, OverflowWrap, WordBreak, LineClamp,
+    Font, FontFamily, FontSize, FontWeight, FontStyle, LineHeight, LetterSpacing, TextIndent, Width, Height, MinWidth, MinHeight, MaxWidth, MaxHeight, AspectRatio, ObjectFit,
+    Margin, MarginTop, MarginRight, MarginBottom, MarginLeft, MarginInline, MarginBlock, Padding, PaddingTop, PaddingRight, PaddingBottom, PaddingLeft, PaddingInline, PaddingBlock,
+    Inset, Top, Right, Bottom, Left, InsetInline, InsetBlock, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, BorderInline, BorderBlock, BorderWidth, BorderStyle, BorderColor,
+    BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth, BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle,
+    BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor, BorderRadius, RadiusTopLeft, RadiusTopRight, RadiusBottomRight, RadiusBottomLeft, BorderCollapse, BorderSpacing, BoxShadow, Outline,
+    Flex, FlexDirection, FlexWrap, FlexFlow, FlexGrow, FlexShrink, FlexBasis, Order, JustifyContent, AlignItems, AlignContent, AlignSelf, JustifyItems, JustifySelf, PlaceItems, PlaceContent, PlaceSelf,
+    Gap, RowGap, ColumnGap, GridColumns, GridRows, GridAreas, GridTemplate, GridFlow, GridAutoRows, GridAutoColumns, GridColumn, GridRow, GridColumnStart, GridColumnEnd, GridRowStart, GridRowEnd, GridArea,
+    ZIndex, Transform, Translate, Content, PointerEvents, Animation, AnimationName, ClipPath, Clip, Columns, Fill, Stroke, Mask, BackgroundClip, Cursor,
+}
+
+/// What a property's name means, or `Unknown` for those that make no difference here.
+pub fn prop_of(name: str) -> Prop {
+    match name {
+        "all" => .All, "color" => .Color, "background" => .Background, "background-color" => .BackgroundColor, "background-image" => .BackgroundImage,
+        "background-size" => .BackgroundSize, "background-position" => .BackgroundPosition, "background-repeat" => .BackgroundRepeat,
+        "display" => .Display, "position" => .Position, "float" => .Float, "clear" => .Clear, "visibility" => .Visibility, "opacity" => .Opacity,
+        "overflow" => .Overflow, "overflow-x" => .OverflowX, "overflow-y" => .OverflowY, "box-sizing" => .BoxSizing, "white-space" => .WhiteSpace, "text-wrap" => .Unknown,
+        "text-align" => .TextAlign, "text-transform" => .TextTransform, "text-decoration" | "text-decoration-line" => .TextDecoration, "text-overflow" => .TextOverflow,
+        "list-style" | "list-style-type" => .ListStyle, "vertical-align" => .VerticalAlign, "overflow-wrap" | "word-wrap" => .OverflowWrap, "word-break" => .WordBreak,
+        "-webkit-line-clamp" | "line-clamp" => .LineClamp,
+        "font" => .Font, "font-family" => .FontFamily, "font-size" => .FontSize, "font-weight" => .FontWeight, "font-style" => .FontStyle,
+        "line-height" => .LineHeight, "letter-spacing" => .LetterSpacing, "text-indent" => .TextIndent,
+        "width" | "inline-size" => .Width, "height" | "block-size" => .Height, "min-width" | "min-inline-size" => .MinWidth, "min-height" | "min-block-size" => .MinHeight,
+        "max-width" | "max-inline-size" => .MaxWidth, "max-height" | "max-block-size" => .MaxHeight, "aspect-ratio" => .AspectRatio, "object-fit" => .ObjectFit,
+        "margin" => .Margin, "margin-top" | "margin-block-start" => .MarginTop, "margin-right" | "margin-inline-end" => .MarginRight,
+        "margin-bottom" | "margin-block-end" => .MarginBottom, "margin-left" | "margin-inline-start" => .MarginLeft, "margin-inline" => .MarginInline, "margin-block" => .MarginBlock,
+        "padding" => .Padding, "padding-top" | "padding-block-start" => .PaddingTop, "padding-right" | "padding-inline-end" => .PaddingRight,
+        "padding-bottom" | "padding-block-end" => .PaddingBottom, "padding-left" | "padding-inline-start" => .PaddingLeft, "padding-inline" => .PaddingInline, "padding-block" => .PaddingBlock,
+        "inset" => .Inset, "top" | "inset-block-start" => .Top, "right" | "inset-inline-end" => .Right, "bottom" | "inset-block-end" => .Bottom, "left" | "inset-inline-start" => .Left,
+        "inset-inline" => .InsetInline, "inset-block" => .InsetBlock,
+        "border" => .Border, "border-top" | "border-block-start" => .BorderTop, "border-right" | "border-inline-end" => .BorderRight, "border-bottom" | "border-block-end" => .BorderBottom,
+        "border-left" | "border-inline-start" => .BorderLeft, "border-inline" => .BorderInline, "border-block" => .BorderBlock,
+        "border-width" => .BorderWidth, "border-style" => .BorderStyle, "border-color" => .BorderColor,
+        "border-top-width" => .BorderTopWidth, "border-right-width" => .BorderRightWidth, "border-bottom-width" | "border-block-end-width" => .BorderBottomWidth, "border-left-width" => .BorderLeftWidth,
+        "border-top-style" => .BorderTopStyle, "border-right-style" => .BorderRightStyle, "border-bottom-style" | "border-block-end-style" => .BorderBottomStyle, "border-left-style" => .BorderLeftStyle,
+        "border-top-color" => .BorderTopColor, "border-right-color" => .BorderRightColor, "border-bottom-color" => .BorderBottomColor, "border-left-color" => .BorderLeftColor,
+        "border-radius" => .BorderRadius, "border-top-left-radius" | "border-start-start-radius" => .RadiusTopLeft, "border-top-right-radius" | "border-start-end-radius" => .RadiusTopRight,
+        "border-bottom-right-radius" | "border-end-end-radius" => .RadiusBottomRight, "border-bottom-left-radius" | "border-end-start-radius" => .RadiusBottomLeft,
+        "border-collapse" => .BorderCollapse, "border-spacing" => .BorderSpacing, "box-shadow" => .BoxShadow,
+        "flex" => .Flex, "flex-direction" => .FlexDirection, "flex-wrap" => .FlexWrap, "flex-flow" => .FlexFlow, "flex-grow" => .FlexGrow, "flex-shrink" => .FlexShrink,
+        "flex-basis" => .FlexBasis, "order" => .Order, "justify-content" => .JustifyContent, "align-items" => .AlignItems, "align-content" => .AlignContent, "align-self" => .AlignSelf,
+        "justify-items" => .JustifyItems, "justify-self" => .JustifySelf, "place-items" => .PlaceItems, "place-content" => .PlaceContent, "place-self" => .PlaceSelf,
+        "gap" | "grid-gap" => .Gap, "row-gap" | "grid-row-gap" => .RowGap, "column-gap" | "grid-column-gap" => .ColumnGap,
+        "grid-template-columns" => .GridColumns, "grid-template-rows" => .GridRows, "grid-template-areas" => .GridAreas, "grid-template" | "grid" => .GridTemplate,
+        "grid-auto-flow" => .GridFlow, "grid-auto-rows" => .GridAutoRows, "grid-auto-columns" => .GridAutoColumns, "grid-column" => .GridColumn, "grid-row" => .GridRow,
+        "grid-column-start" => .GridColumnStart, "grid-column-end" => .GridColumnEnd, "grid-row-start" => .GridRowStart, "grid-row-end" => .GridRowEnd, "grid-area" => .GridArea,
+        "z-index" => .ZIndex, "transform" => .Transform, "translate" => .Translate, "content" => .Content, "pointer-events" => .PointerEvents, "cursor" => .Cursor,
+        "animation" => .Animation, "animation-name" => .AnimationName, "clip-path" => .ClipPath, "clip" => .Clip, "mask" | "-webkit-mask" | "mask-image" | "-webkit-mask-image" => .Mask, "background-clip" | "-webkit-background-clip" => .BackgroundClip, "-webkit-text-fill-color" => .Color, "fill" => .Fill, "stroke" => .Stroke,
+        _ => .Unknown,
+    }
+}
+
+pub struct Decl {
+    pub prop: Prop,
+    pub important: bool,
+    /// The number of the name of a variable.
+    pub name: u32,
+    pub value: str,
+}
+
+@derive(Copy, Eq)
+pub enum PartKind {
+    Tag, Id, Class, Attr, Is, Not, Has,
+    /// How the next compound to the left is related: descendant, child, next sibling, any sibling before.
+    Inside, Child, Next, Later,
+    /// `a` n + `b`; `flag` counts only elements of the same name.
+    Nth, NthLast, OnlyChild, Empty, Root, Hover, Focus, FocusWithin, Checked, Disabled, Enabled, Link, PlaceholderShown, Host, Never,
+}
+
+/// One condition of a selector.
+@derive(Copy)
+pub struct Part { pub kind: PartKind, pub flag: bool = false, pub op: u8 = 0, pub a: i32 = 0, pub b: i32 = 0 }
+
+/// A selector's parts stand from right to left, since that is how they are compared.
+pub struct Rule {
+    pub from: u32,
+    pub to: u32,
+    pub decls: u32,
+    pub decls_end: u32,
+    /// Layer, specificity and order in one number: the higher wins.
+    pub rank: u64,
+    /// 0 for the element itself, 1 for `::before`, 2 for `::after`.
+    pub pseudo: u8,
+    /// The sheet of a shadow that it stands in, or 0 for the page's own. There 1 is for the element
+    /// with the shadow and 2 for what is put into a slot.
+    pub scope: u32,
+    pub aim: u8,
+}
+
+/// The numbers of these names, in every sheet.
+priv const ID_NAME: i32 = 1
+priv const CLASS_NAME: i32 = 2
+
+pub struct Sheet {
+    pub names: Vec<str> = ["", "id", "class"],
+    pub numbers: Map<str, u32> = Map.new<str, u32>(),
+    pub parts: Vec<Part> = [],
+    pub decls: Vec<Decl> = [],
+    pub rules: Vec<Rule> = [],
+    /// The rules whose last compound names this id, class or tag, and those that name none.
+    pub by_id: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>(),
+    pub by_class: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>(),
+    pub by_tag: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>(),
+    /// Those that only ask for an attribute, by its name.
+    pub by_attr: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>(),
+    pub others: Vec<u32> = [],
+    /// Alternatives in `:is()`, `:not()` and `:has()`, each as a range of `parts`.
+    pub choices: Vec<(u32, u32)> = [],
+    pub layers: Vec<str> = [],
+    /// Sheets that this one asks for.
+    pub imports: Vec<str> = [],
+    /// What a variable is where nobody sets it.
+    pub defaults: Map<u32, str> = Map.new<u32, str>(),
+    pub width: f32 = 1000.0,
+    pub height: f32 = 800.0,
+    pub hover_rules: bool = false,
+    /// What the rules that are read now stand in.
+    pub scope: u32 = 0,
+}
+
+pub fn Sheet.number(mut s: Sheet, name: str) -> u32 {
+    if s.numbers.lookup(name) is .Some(n) { return n }
+    let n = s.names.len().to_u32()
+    s.names.push(name.clone())
+    s.numbers.insert(name.clone(), n)
+    n
+}
+
+/// The position after the text or bracket that starts at `i`, or after one byte.
+priv fn skip_one(b: [u8], i: u64) -> u64 {
+    let n = b.len()
+    let c = b[i]
+    if c == '\\' { return std.num.min(i + 2, n) }
+    if c == '"' || c == '\'' {
+        let k = i + 1
+        while k < n && b[k] != c { k += if b[k] == '\\' { 2 } else { 1 } }
+        return std.num.min(k + 1, n)
+    }
+    if c == '(' || c == '[' || c == '{' {
+        let close: u8 = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
+        let k = i + 1
+        let depth: u64 = 1
+        while k < n {
+            let d = b[k]
+            if d == '"' || d == '\'' || d == '\\' { k = skip_one(b, k); continue }
+            if d == c { depth += 1 } else if d == close { depth -= 1; if depth == 0 { return k + 1 } }
+            k += 1
+        }
+        return n
+    }
+    i + 1
+}
+
+/// Splits at `at` wherever it stands outside of brackets and quotes.
+pub fn split_outside(s: str, at: u8) -> Vec<str> {
+    let b: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == at {
+            out.push(s[start..i].trim())
+            start = i + 1
+            i += 1
+        } else { i = skip_one(b, i) }
+    }
+    let rest = s[start..b.len()].trim()
+    if !rest.is_empty() || at != ' ' { out.push(rest) }
+    if at == ' ' { out.retain({ w => !w.is_empty() }) }
+    out
+}
+
+/// The sheet without its comments.
+priv fn without_comments(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let at = std.bytes.find(b, i, n, "/*")
+        out.push_bytes(b[i..at])
+        if at == n { break }
+        i = std.num.min(std.bytes.find(b, at + 2, n, "*/") + 2, n)
+    }
+    out.into_str_lossy()
+}
+
+/// Whether a media query holds for this window.
+pub fn media_holds(query: str, width: f32, height: f32) -> bool {
+    for one in split_outside(query.ascii_lower_str(), ',') { if one_media_holds(one, width, height) { return true } }
+    false
+}
+
+priv fn one_media_holds(query: str, width: f32, height: f32) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    let bytes: [u8] = q
+    let i: u64 = 0
+    let flip = false
+    let result = true
+    let either = false
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c <= ' ' { i += 1; continue }
+        let holds = true
+        if c == '(' {
+            let end = skip_one(bytes, i)
+            let inner = q[i + 1..std.num.max(end, i + 2) - 1].trim()
+            i = end
+            holds = if inner.starts_with("(") || inner.starts_with("not ") { one_media_holds(inner, width, height) } else { feature_holds(inner, width, height) }
+        } else {
+            let start = i
+            while i < bytes.len() && bytes[i] > ' ' && bytes[i] != '(' { i += 1 }
+            match q[start..i].clone() {
+                "and" | "only" => continue,
+                "not" => { flip = !flip; continue },
+                "or" => { either = true; continue },
+                "screen" | "all" => {},
+                _ => holds = false,
+            }
+        }
+        if either { result = result || holds; either = false } else { result = result && holds }
+    }
+    result != flip
+}
+
+priv fn feature_holds(f: str, width: f32, height: f32) -> bool {
+    // Ranges such as `400px <= width < 700px`.
+    if f.contains("<") || f.contains(">") {
+        let w = f.replace("<=", " l ").replace(">=", " g ").replace("<", " l ").replace(">", " g ")
+        let words = split_outside(w, ' ')
+        let ok = true
+        let i: u64 = 0
+        while i + 2 < words.len() + 0 {
+            let a = media_value(words[i], width, height)
+            let b = media_value(words[i + 2], width, height)
+            if words[i + 1] == "l" { ok = ok && a <= b } else { ok = ok && a >= b }
+            i += 2
+        }
+        return ok
+    }
+    let at = f.find(":") ?? f.len()
+    let name = f[0..at].trim()
+    let value = if at < f.len() { f[at + 1..f.len()].trim() } else { "" }
+    match name {
+        "min-width" | "min-device-width" => width >= media_value(value, width, height),
+        "max-width" | "max-device-width" => width <= media_value(value, width, height),
+        "min-height" => height >= media_value(value, width, height),
+        "max-height" => height <= media_value(value, width, height),
+        "orientation" => (value == "landscape") == (width > height),
+        "prefers-color-scheme" => value == "light",
+        "prefers-reduced-motion" => value != "no-preference",
+        "hover" | "any-hover" => value != "none",
+        "pointer" | "any-pointer" => value == "fine",
+        "color" => true,
+        "scripting" => value == "enabled",
+        _ => false,
+    }
+}
+
+priv fn media_value(v: str, width: f32, height: f32) -> f32 {
+    if v == "width" { return width }
+    if v == "height" { return height }
+    let (n, unit) = number_and_unit(v)
+    match unit { "em" | "rem" => n * 16.0, _ => n }
+}
+
+/// Reads a number and the letters behind it.
+pub fn number_and_unit(v: str) -> (f32, str) {
+    let b: [u8] = v
+    let n = b.len()
+    let i: u64 = 0
+    if i < n && (b[i] == '-' || b[i] == '+') { i += 1 }
+    while i < n && ((b[i] >= '0' && b[i] <= '9') || b[i] == '.') { i += 1 }
+    if i + 1 < n && b[i] == 'e' && ((b[i + 1] >= '0' && b[i + 1] <= '9') || (b[i + 1] == '-' && i + 2 < n && b[i + 2] >= '0' && b[i + 2] <= '9')) {
+        i += 2
+        while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    }
+    let text = v[(if n > 0 && b[0] == '+' { 1u64 } else { 0u64 })..i].clone()
+    if text.starts_with(".") { text = "0$text" } else if text.starts_with("-.") { text = "-0${text[1..text.len()]}" }
+    if text.ends_with(".") { text.push("0") }
+    let number = std.num.parse_f64(text) catch { _ => std.f64.NAN }
+    (number.to_f32(), v[i..n].clone().ascii_lower_str())
+}
+
+/// Adds the rules in `source`.
+pub fn Sheet.read(mut s: Sheet, source: str) { s.read_block(without_comments(source), "", "", 0) }
+
+/// Reads rules. `parent` is the selector around them, if they are nested in one.
+priv fn Sheet.read_block(mut s: Sheet, source: str, parent: str, layer: str, depth: u64) {
+    if depth > 12 { return }
+    let b: [u8] = source
+    let n = b.len()
+    let i: u64 = 0
+    let plain = ""
+    while i < n {
+        while i < n && (b[i] <= ' ' || b[i] == ';' || b[i] == '}') { i += 1 }
+        let start = i
+        while i < n && b[i] != '{' && b[i] != ';' && b[i] != '}' { i = skip_one(b, i) }
+        if start >= n { break }
+        let head = source[start..i].trim()
+        if i >= n || b[i] != '{' {
+            if head.starts_with("@import") { s.note_import(head) } else if head.starts_with("@layer") {
+                for name in split_outside(head[6..head.len()].clone(), ',') { let _ = s.layer_number(join_layer(layer, name)) }
+            } else if !parent.is_empty() && !head.starts_with("@") { plain.push(head); plain.push(";") }
+            continue
+        }
+        let end = skip_one(b, i)
+        // `a:hover {` in a nested block looks like a declaration only if a brace follows its colon at once.
+        let body = source[i + 1..std.num.max(end, i + 2) - 1].clone()
+        i = end
+        if !head.starts_with("@") {
+            let selector = if parent.is_empty() { head } else { nested_selector(parent, head) }
+            s.read_rule(selector, body, layer, depth)
+            continue
+        }
+        let space = head.find(" ") ?? head.len()
+        let bracket = head.find("(") ?? head.len()
+        let cut = std.num.min(space, bracket)
+        let rest = head[cut..head.len()].trim()
+        match head[0..cut].clone().ascii_lower_str() {
+            "@media" => if media_holds(rest, s.width, s.height) { s.nest(body, parent, layer, depth) },
+            "@supports" => if supported(rest) { s.nest(body, parent, layer, depth) },
+            "@container" => {
+                let at = rest.find("(") ?? rest.len()
+                if at < rest.len() && !rest.contains("style(") && one_media_holds(rest[at..rest.len()].clone().ascii_lower_str(), s.width, s.height) { s.nest(body, parent, layer, depth) }
+            },
+            "@layer" => {
+                let name = join_layer(layer, if rest.is_empty() { "(${s.layers.len()})" } else { rest })
+                let _ = s.layer_number(name)
+                s.nest(body, parent, name, depth)
+            },
+            "@scope" | "@starting-style" | "@keyframes" | "@font-face" | "@page" => {},
+            "@property" => {
+                for d in split_outside(body, ';') {
+                    if d.starts_with("initial-value") {
+                        let at = d.find(":") ?? (d.len() - 1)
+                        let name = s.number(rest)
+                        s.defaults.insert(name, d[at + 1..d.len()].trim())
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if !plain.is_empty() { s.add_rules(parent, plain, layer) }
+}
+
+priv fn Sheet.nest(mut s: Sheet, body: str, parent: str, layer: str, depth: u64) { s.read_block(body, parent, layer, depth + 1) }
+
+priv fn join_layer(outer: str, name: str) -> str { if outer.is_empty() { name.trim() } else { "$outer.${name.trim()}" } }
+
+/// The layers count in the order in which they are first named.
+priv fn Sheet.layer_number(mut s: Sheet, name: str) -> u64 {
+    if name.is_empty() { return 1023 }
+    for i in 0..s.layers.len() { if s.layers[i] == name { return i } }
+    s.layers.push(name.clone())
+    std.num.min(s.layers.len() - 1, 1022)
+}
+
+priv fn Sheet.note_import(mut s: Sheet, head: str) {
+    let rest = head[7..head.len()].trim()
+    let b: [u8] = rest
+    if b.len() < 2 { return }
+    let url = ""
+    let tail = ""
+    if rest.starts_with("url(") {
+        let end = skip_one(b, 3)
+        url = unquote(rest[4..end - 1].trim())
+        tail = rest[end..b.len()].trim()
+    } else {
+        let end = skip_one(b, 0)
+        url = unquote(rest[0..end].clone())
+        tail = rest[end..b.len()].trim()
+    }
+    if tail.is_empty() || tail.starts_with("layer") || media_holds(tail, s.width, s.height) { s.imports.push(url) }
+}
+
+pub fn unquote(s: str) -> str {
+    if s.len() >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) { s[1..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn supported(q: str) -> bool {
+    let low = q.trim().ascii_lower_str()
+    if low.starts_with("not") { return !supported(low[3..low.len()].clone()) }
+    if low.starts_with("selector(") { return !low.contains("-moz-") && !low.contains(":-ms-") && !low.contains("::") }
+    for never in ["-moz-", "-ms-", "-webkit-touch-callout", "-webkit-hyphens", "animation-timeline", "anchor-name", "subgrid", "masonry", "backdrop-filter", "font: -apple"] { if low.contains(never) { return false } }
+    true
+}
+
+/// `child` as it is meant inside `parent`.
+priv fn nested_selector(parent: str, child: str) -> str {
+    let around = if parent.contains(",") { ":is($parent)" } else { parent.clone() }
+    let out = ""
+    for one in split_outside(child, ',') {
+        if !out.is_empty() { out.push(",") }
+        if one.contains("&") { out.push(one.replace("&", around)) } else { out.push("$around $one") }
+    }
+    out
+}
+
+priv fn Sheet.read_rule(mut s: Sheet, selector: str, body: str, layer: str, depth: u64) {
+    if body.contains("{") {
+        s.read_block(body, selector, layer, depth + 1)
+        return
+    }
+    s.add_rules(selector, body, layer)
+}
+
+/// Reads declarations into `out`.
+pub fn Sheet.read_decls(mut s: Sheet, body: str, mut out: Vec<Decl>) {
+    let b: [u8] = body
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (b[i] <= ' ' || b[i] == ';') { i += 1 }
+        let start = i
+        while i < n && b[i] != ':' && b[i] != ';' { i += 1 }
+        if i >= n { break }
+        if b[i] == ';' { continue }
+        let name = body[start..i].trim()
+        let from = i + 1
+        i = from
+        while i < n && b[i] != ';' { i = skip_one(b, i) }
+        let value = body[from..i].trim()
+        let important = false
+        if value.ends_with("!important") || value.ends_with("! important") {
+            important = true
+            value = value[0..(value.rfind("!") ?? value.len())].trim()
+        }
+        if name.starts_with("--") {
+            let number = s.number(name)
+            out.push(Decl { prop: .Var, important, name: number, value: move value })
+            continue
+        }
+        name = name.ascii_lower_str()
+        let prop = prop_of(name)
+        if prop == .Unknown && name.starts_with("-webkit-") { prop = prop_of(name[8..name.len()].clone()) }
+        if prop == .Unknown || value.is_empty() || value.starts_with("-moz-") || value.starts_with("-ms-") { continue }
+        out.push(Decl { prop, important, name: 0, value: move value })
+    }
+}
+
+priv fn Sheet.add_rules(mut s: Sheet, selector: str, body: str, layer: str) {
+    let from = s.decls.len().to_u32()
+    let fresh: Vec<Decl> = []
+    s.read_decls(body, mut fresh)
+    if fresh.is_empty() { return }
+    s.decls.append_move(move fresh)
+    let to = s.decls.len().to_u32()
+    let level = s.layer_number(layer)
+    for one in split_outside(selector, ',') {
+        let before = s.parts.len()
+        let (start, weight, pseudo) = s.read_selector(one) catch { BadSelector { .. } => { s.parts.truncate(before); continue } }
+        let rule = s.rules.len().to_u32()
+        let aim = if pseudo & 4 != 0 { 2u8 } else {
+            let host = false
+            for i in before..s.parts.len() { match s.parts[i].kind { .Host => host = true, .Inside | .Child | .Next | .Later => break, _ => {} } }
+            if host { 1u8 } else { 0 }
+        }
+        // The page itself has no slots.
+        if aim == 2 && s.scope == 0 { s.parts.truncate(before); continue }
+        // What the page says of these elements goes before what their shadows say.
+        if aim != 0 { weight = weight >> 10 }
+        s.rules.push(Rule { from: start, to: s.parts.len().to_u32(), decls: from, decls_end: to, rank: level << 54 | weight << 24 | rule.to_u64(), pseudo: pseudo & 3, scope: s.scope, aim })
+        s.file(rule)
+    }
+}
+
+/// Files a rule under the most telling name in its last compound.
+priv fn Sheet.file(mut s: Sheet, rule: u32) {
+    let (id, class, tag, attr) = (0u32, 0u32, 0u32, 0u32)
+    // An `:is()` or `:where()` with a single choice says as much as the choice.
+    let open: Vec<(u32, u32)> = [(s.rules[rule.to_u64()].from, s.rules[rule.to_u64()].to)]
+    while !open.is_empty() {
+        let (from, to) = open.pop() ?? (0u32, 0u32)
+        for i in from.to_u64()..to.to_u64() {
+            let p = s.parts[i]
+            match p.kind {
+                .Inside | .Child | .Next | .Later => break,
+                .Id => id = p.a.to_u32(),
+                .Class => class = p.a.to_u32(),
+                .Tag => tag = p.a.to_u32(),
+                .Attr => attr = p.a.to_u32(),
+                .Hover => s.hover_rules = true,
+                .Is => if p.b == p.a + 1 { open.push(s.choices[p.a.to_u64()]) },
+                _ => {},
+            }
+        }
+    }
+    if id != 0 { put_in(mut s.by_id, id, rule) } else if class != 0 { put_in(mut s.by_class, class, rule) } else if tag != 0 { put_in(mut s.by_tag, tag, rule) } else if attr != 0 { put_in(mut s.by_attr, attr, rule) } else { s.others.push(rule) }
+}
+
+priv fn put_in(mut m: Map<u32, Vec<u32>>, key: u32, rule: u32) {
+    let list = m.remove(key) ?? []
+    list.push(rule)
+    m.insert(key, move list)
+}
+
+pub struct BadSelector {}
+
+/// The name at `i`, with its escapes undone. Moves `i` past it.
+priv fn css_name(b: [u8], mut i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            i += 1
+            let code: u32 = 0
+            let digits: u64 = 0
+            while i < b.len() && digits < 6 {
+                let d = std.text.ascii_lower(b[i])
+                let v = if d >= '0' && d <= '9' { d - '0' } else if d >= 'a' && d <= 'f' { d - 'a' + 10 } else { break }
+                code = code * 16 + v.to_u32()
+                digits += 1
+                i += 1
+            }
+            if digits > 0 {
+                let _ = out.push_scalar(code)
+                if i < b.len() && b[i] <= ' ' { i += 1 }
+            } else { out.push_byte(b[i]); i += 1 }
+        } else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c >= 128 {
+            out.push_byte(c)
+            i += 1
+        } else { break }
+    }
+    out.into_str_lossy()
+}
+
+/// The text in the bracket at `i`. Moves `i` past it.
+priv fn bracket_text(s: str, mut i: u64) -> str {
+    let end = skip_one(s, i)
+    let inner = s[i + 1..std.num.max(end, i + 2) - 1].trim()
+    i = end
+    inner
+}
+
+/// Reads one selector into `parts`, right to left, up to their end. Returns where it begins, its
+/// weight and its pseudo-element.
+priv fn Sheet.read_selector(mut s: Sheet, text: str) -> (u32, u64, u8) fails { BadSelector } {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 { fail BadSelector {} }
+    let compounds: Vec<Vec<Part>> = []
+    let current: Vec<Part> = []
+    let relation: Vec<PartKind> = []
+    let weight: u64 = 0
+    let pseudo: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c <= ' ' || c == '>' || c == '+' || c == '~' {
+            let kind = PartKind.Inside
+            while i < n && (b[i] <= ' ' || b[i] == '>' || b[i] == '+' || b[i] == '~') {
+                match b[i] { '>' => kind = .Child, '+' => kind = .Next, '~' => kind = .Later, _ => {} }
+                i += 1
+            }
+            if i >= n { break }
+            compounds.push(std.mem.take(mut current))
+            relation.push(kind)
+            continue
+        }
+        if pseudo != 0 && c != ':' { fail BadSelector {} }
+        match c {
+            '*' => i += 1,
+            '#' => {
+                i += 1
+                let name = css_name(b, mut i)
+                current.push(Part { kind: .Id, a: s.number(name).to_i32() })
+                weight += 1 << 16
+            },
+            '.' => {
+                i += 1
+                let name = css_name(b, mut i)
+                if name.is_empty() { fail BadSelector {} }
+                current.push(Part { kind: .Class, a: s.number(name).to_i32() })
+                weight += 1 << 8
+            },
+            '[' => {
+                let inner = bracket_text(text, mut i)
+                current.push(s.attr_part(inner))
+                weight += 1 << 8
+            },
+            ':' => {
+                i += 1
+                let double = i < n && b[i] == ':'
+                if double { i += 1 }
+                let name = css_name(b, mut i).ascii_lower_str()
+                let inner = if i < n && b[i] == '(' { bracket_text(text, mut i) } else { "" }
+                match name {
+                    "before" => { pseudo = 1; weight += 1; continue },
+                    "after" => { pseudo = 2; weight += 1; continue },
+                    "slotted" => {
+                        // Of what is slotted only its own compound counts.
+                        compounds = []
+                        relation = []
+                        current = []
+                        let _ = s.pseudo_part("is", inner, mut current)?
+                        pseudo = 4
+                        weight += 1 << 8
+                        continue
+                    },
+                    _ => if double { fail BadSelector {} },
+                }
+                if name != "where" && name != "is" && name != "not" && name != "has" { weight += 1 << 8 }
+                let more = s.pseudo_part(name, inner, mut current)?
+                weight += more
+            },
+            _ => {
+                let name = css_name(b, mut i)
+                if name.is_empty() { fail BadSelector {} }
+                current.push(Part { kind: .Tag, a: s.number(name.ascii_lower_str()).to_i32() })
+                weight += 1
+            },
+        }
+    }
+    compounds.push(move current)
+    let start = s.parts.len().to_u32()
+    let k = compounds.len()
+    while k > 0 {
+        k -= 1
+        for p in compounds[k] { s.parts.push(p) }
+        if k > 0 { s.parts.push(Part { kind: relation[k - 1] }) }
+    }
+    (start, std.num.min(weight, (1 << 30) - 1), pseudo)
+}
+
+priv fn Sheet.attr_part(mut s: Sheet, inner: str) -> Part {
+    let at = inner.find("=") ?? inner.len()
+    if at == inner.len() { return Part { kind: .Attr, a: s.number(inner.ascii_lower_str()).to_i32() } }
+    let op = if at > 0 { inner.byte(at - 1) } else { ' ' }
+    let special = op == '~' || op == '|' || op == '^' || op == '$' || op == '*'
+    let name = inner[0..(if special { at - 1 } else { at })].trim().ascii_lower_str()
+    let value = inner[at + 1..inner.len()].trim()
+    let fold = false
+    if value.ends_with(" i") || value.ends_with("\"i") { fold = true; value = value[0..value.len() - 1].trim() }
+    if value.ends_with(" s") { value = value[0..value.len() - 1].trim() }
+    Part { kind: .Attr, a: s.number(name).to_i32(), b: s.number(unquote(value)).to_i32(), op: if special { op } else { '=' }, flag: fold }
+}
+
+priv fn Sheet.pseudo_part(mut s: Sheet, name: str, inner: str, mut out: Vec<Part>) -> u64 fails { BadSelector } {
+    let simple = match name {
+        "first-child" => Part { kind: .Nth, b: 1 },
+        "last-child" => Part { kind: .NthLast, b: 1 },
+        "first-of-type" => Part { kind: .Nth, b: 1, flag: true },
+        "last-of-type" => Part { kind: .NthLast, b: 1, flag: true },
+        "only-child" => Part { kind: .OnlyChild },
+        "only-of-type" => Part { kind: .OnlyChild, flag: true },
+        "empty" => Part { kind: .Empty },
+        "root" => Part { kind: .Root },
+        "host" => { out.push(Part { kind: .Host }); return if inner.is_empty() { 0 } else { s.pseudo_part("is", inner, mut out)? } },
+        "hover" => Part { kind: .Hover },
+        "focus" | "focus-visible" => Part { kind: .Focus },
+        "focus-within" => Part { kind: .FocusWithin },
+        "checked" => Part { kind: .Checked },
+        "disabled" => Part { kind: .Disabled },
+        "enabled" => Part { kind: .Enabled },
+        "link" | "any-link" => Part { kind: .Link },
+        "placeholder-shown" => Part { kind: .PlaceholderShown },
+        "defined" | "scope" => return 0,
+        "nth-child" | "nth-of-type" | "nth-last-child" | "nth-last-of-type" => {
+            let cut = inner.find(" of ") ?? inner.len()
+            let (a, b) = nth_numbers(inner[0..cut].clone().ascii_lower_str())
+            Part { kind: if name.starts_with("nth-last") { .NthLast } else { .Nth }, a, b, flag: name.ends_with("type") }
+        },
+        "is" | "where" | "not" | "has" | "matches" | "-webkit-any" => {
+            let ranges: Vec<(u32, u32)> = []
+            let heaviest: u64 = 0
+            for one in split_outside(inner, ',') {
+                let before = s.parts.len()
+                let relative = one.starts_with(">") || one.starts_with("+") || one.starts_with("~")
+                let (start, weight, pseudo) = s.read_selector(if relative { one[1..one.len()].trim() } else { one }) catch {
+                    BadSelector { .. } => { s.parts.truncate(before); if name == "not" { fail BadSelector {} }; continue },
+                }
+                if pseudo != 0 { s.parts.truncate(before); continue }
+                heaviest = std.num.max(heaviest, weight)
+                ranges.push((start, s.parts.len().to_u32()))
+            }
+            let from = s.choices.len()
+            for r in ranges { s.choices.push(r) }
+            out.push(Part { kind: match name { "not" => .Not, "has" => .Has, _ => .Is }, a: from.to_i32(), b: s.choices.len().to_i32() })
+            return if name == "where" { 0 } else { heaviest }
+        },
+        _ => Part { kind: .Never },
+    }
+    out.push(simple)
+    0
+}
+
+priv fn nth_numbers(t: str) -> (i32, i32) {
+    let s = t.replace(" ", "")
+    if s == "odd" { return (2, 1) }
+    if s == "even" { return (2, 0) }
+    let at = s.find("n") ?? s.len()
+    if at == s.len() { return (0, small_int(s)) }
+    let a = match s[0..at].clone() { "" | "+" => 1i32, "-" => -1, o => small_int(o) }
+    (a, if at + 1 < s.len() { small_int(s[at + 1..s.len()].clone()) } else { 0 })
+}
+
+pub fn small_int(s: str) -> i32 {
+    let t = if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    let n = std.num.parse_i64(t) catch { _ => 0 }
+    std.num.clamp(n, -1_000_000_000, 1_000_000_000).to_i32()
+}
+
+// ---- comparing ----
+
+/// What selectors ask about elements, as numbers of the sheet's names. It is made once for the whole
+/// page. Empty keys make `fits` compare the names themselves, which is quicker for a few elements.
+pub struct Keys {
+    pub tags: Vec<u32> = [],
+    pub ids: Vec<u32> = [],
+    /// Where the classes of a node begin; they end where the next node's begin.
+    pub starts: Vec<u32> = [],
+    pub classes: Vec<u32> = [],
+    /// The same for the names of attributes, but only those that rules are filed under.
+    pub attr_starts: Vec<u32> = [],
+    pub attrs: Vec<u32> = [],
+}
+
+pub fn Keys.of(d: Dom, s: Sheet) -> Keys {
+    let k = Keys {}
+    for i in 0..d.nodes.len() {
+        k.starts.push(k.classes.len().to_u32())
+        k.attr_starts.push(k.attrs.len().to_u32())
+        let (tag, id) = (0u32, 0u32)
+        if d.nodes[i].kind == ELEMENT {
+            tag = s.numbers.lookup(d.nodes[i].text) ?? 0
+            for a in d.nodes[i].attrs {
+                if s.numbers.lookup(a.name) is .Some(c) { if s.by_attr.contains(c) { k.attrs.push(c) } }
+                if a.name == "id" { id = s.numbers.lookup(a.value) ?? 0 }
+                if a.name == "class" {
+                    let b: [u8] = a.value
+                    let at: u64 = 0
+                    while at < b.len() {
+                        while at < b.len() && b[at] <= ' ' { at += 1 }
+                        let from = at
+                        while at < b.len() && b[at] > ' ' { at += 1 }
+                        if at > from { if s.numbers.lookup(a.value[from..at]) is .Some(c) { k.classes.push(c) } }
+                    }
+                }
+            }
+        }
+        k.tags.push(tag)
+        k.ids.push(id)
+    }
+    k.starts.push(k.classes.len().to_u32())
+    k.attr_starts.push(k.attrs.len().to_u32())
+    k
+}
+
+priv fn prev_element(d: Dom, n: u32) -> u32 {
+    let i = d.nodes[n.to_u64()].prev
+    while i != 0 && d.nodes[i.to_u64()].kind != ELEMENT { i = d.nodes[i.to_u64()].prev }
+    i
+}
+
+priv fn next_element(d: Dom, n: u32) -> u32 {
+    let i = d.nodes[n.to_u64()].next
+    while i != 0 && d.nodes[i.to_u64()].kind != ELEMENT { i = d.nodes[i.to_u64()].next }
+    i
+}
+
+/// How many elements stand before `n`, or behind it, counting itself.
+priv fn place_of(d: Dom, n: u32, from_end: bool, same: bool) -> i32 {
+    let count: i32 = 1
+    let i = if from_end { next_element(d, n) } else { prev_element(d, n) }
+    while i != 0 {
+        if !same || d.nodes[i.to_u64()].text == d.nodes[n.to_u64()].text { count += 1 }
+        i = if from_end { next_element(d, i) } else { prev_element(d, i) }
+    }
+    count
+}
+
+priv fn nth_fits(place: i32, a: i32, b: i32) -> bool {
+    if a == 0 { return place == b }
+    let gap = place - b
+    gap % a == 0 && gap / a >= 0
+}
+
+priv fn attr_fits(d: Dom, s: Sheet, n: u32, p: Part) -> bool {
+    let .Some(have) = d.attr(n, s.names[p.a.to_u64()]) else { return false }
+    if p.op == 0 { return true }
+    let want = s.names[p.b.to_u64()]
+    if p.flag {
+        let (h, w) = (have.to_owned().ascii_lower_str(), want.ascii_lower_str())
+        return text_fits(h, w, p.op)
+    }
+    text_fits(have, want, p.op)
+}
+
+priv fn text_fits(have: str, want: str, op: u8) -> bool {
+    match op {
+        '=' => have == want,
+        '^' => !want.is_empty() && have.starts_with(want),
+        '$' => !want.is_empty() && have.ends_with(want),
+        '*' => !want.is_empty() && have.contains(want),
+        '|' => have == want || (have.starts_with(want) && have.len() > want.len() && have.byte(want.len()) == '-'),
+        _ => { for w in split_outside(have, ' ') { if w == want { return true } }; false },
+    }
+}
+
+/// Whether the selector in `[i, end)` of the parts fits the node `n`.
+pub fn fits(d: Dom, s: Sheet, k: Keys, n: u32, start: u32, end: u32) -> bool {
+    let i = start.to_u64()
+    let stop = end.to_u64()
+    let at = n.to_u64()
+    while i < stop {
+        let p = s.parts[i]
+        i += 1
+        let ok = match p.kind {
+            .Tag => if k.tags.is_empty() { d.nodes[at].text == s.names[p.a.to_u64()] } else { k.tags[at] == p.a.to_u32() },
+            .Id => if k.tags.is_empty() { attr_fits(d, s, n, Part { kind: .Attr, a: ID_NAME, b: p.a, op: '=' }) } else { k.ids[at] == p.a.to_u32() },
+            .Class => if k.tags.is_empty() { attr_fits(d, s, n, Part { kind: .Attr, a: CLASS_NAME, b: p.a, op: '~' }) } else {
+                let found = false
+                for c in k.starts[at].to_u64()..k.starts[at + 1].to_u64() { if k.classes[c] == p.a.to_u32() { found = true; break } }
+                found
+            },
+            .Attr => attr_fits(d, s, n, p),
+            .Is => any_fits(d, s, k, n, p),
+            .Not => !any_fits(d, s, k, n, p),
+            .Has => {
+                let found = false
+                let e = d.after(n, n)
+                let tries: u64 = 0
+                while e != 0 && !found && tries < 3000 {
+                    if d.is_element(e) && any_fits(d, s, k, e, p) { found = true }
+                    e = d.after(e, n)
+                    tries += 1
+                }
+                found
+            },
+            .Nth => nth_fits(place_of(d, n, false, p.flag), p.a, p.b),
+            .NthLast => nth_fits(place_of(d, n, true, p.flag), p.a, p.b),
+            .OnlyChild => place_of(d, n, false, p.flag) == 1 && place_of(d, n, true, p.flag) == 1,
+            .Empty => d.nodes[at].first == 0,
+            .Root => d.parent(n) == ROOT,
+            .Hover => d.hover != 0 && d.is_under(d.hover, n),
+            .Focus => d.focus == n,
+            .FocusWithin => d.focus != 0 && d.is_under(d.focus, n),
+            .Checked => d.is_ticked(n),
+            .Disabled => d.attr(n, "disabled") is .Some(_),
+            .Enabled => d.attr(n, "disabled") is .None && match d.nodes[at].text { "input" | "button" | "select" | "textarea" => true, _ => false },
+            .Link => d.is(n, "a") && d.attr(n, "href") is .Some(_),
+            .PlaceholderShown => d.attr(n, "placeholder") is .Some(_) && d.value_of(n).is_empty(),
+            .Host => d.shadows.contains(n),
+            .Never => false,
+            .Child => {
+                let up = d.parent(n)
+                if !d.hosts.is_empty() && i < stop && s.parts[i].kind == .Host { up = d.hosts.lookup(up) ?? 0 }
+                return up != 0 && d.is_element(up) && fits(d, s, k, up, i.to_u32(), end)
+            },
+            .Inside => {
+                let up = d.parent(n)
+                while up != 0 && d.is_element(up) {
+                    if fits(d, s, k, up, i.to_u32(), end) { return true }
+                    up = d.parent(up)
+                }
+                if up != 0 && !d.hosts.is_empty() && i < stop && s.parts[i].kind == .Host { if d.hosts.lookup(up) is .Some(h) { return fits(d, s, k, h, i.to_u32(), end) } }
+                return false
+            },
+            .Next => {
+                let e = prev_element(d, n)
+                return e != 0 && fits(d, s, k, e, i.to_u32(), end)
+            },
+            .Later => {
+                let e = prev_element(d, n)
+                while e != 0 {
+                    if fits(d, s, k, e, i.to_u32(), end) { return true }
+                    e = prev_element(d, e)
+                }
+                return false
+            },
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn any_fits(d: Dom, s: Sheet, k: Keys, n: u32, p: Part) -> bool {
+    for c in p.a.to_u64()..p.b.to_u64() {
+        let (from, to) = s.choices[c]
+        if fits(d, s, k, n, from, to) { return true }
+    }
+    false
+}
+
+/// What a field holds now.
+pub fn Dom.value_of(d: Dom, n: u32) -> str {
+    if d.values.get_view(n) is .Some(v) { return v.to_owned() }
+    match d.nodes[n.to_u64()].text {
+        "textarea" => d.words(n),
+        "select" => {
+            let o = d.chosen_option(n)
+            if o == 0 { "" } else { d.option_value(o) }
+        },
+        _ => d.attr_text(n, "value"),
+    }
+}
+
+pub fn Dom.option_value(d: Dom, o: u32) -> str { if d.attr(o, "value") is .Some(v) { v.to_owned() } else { d.words(o).trim() } }
+
+/// The option of a select that is chosen, or 0 if it has none.
+pub fn Dom.chosen_option(d: Dom, select: u32) -> u32 {
+    let (first, marked) = (0u32, 0u32)
+    let n = d.after(select, select)
+    while n != 0 {
+        if d.is(n, "option") {
+            if first == 0 { first = n }
+            if d.values.get_view(select) is .Some(v) { if d.option_value(n) == v { return n } }
+            if d.attr(n, "selected") is .Some(_) { marked = n }
+        }
+        n = d.after(n, select)
+    }
+    if marked != 0 { marked } else { first }
+}
+
+pub fn Dom.is_ticked(d: Dom, n: u32) -> bool {
+    if d.ticks.lookup(n) is .Some(t) { return t }
+    if d.is(n, "option") { return d.attr(n, "selected") is .Some(_) }
+    d.attr(n, "checked") is .Some(_)
+}
+
+/// All elements in `top` that fit any of the selectors in `text`, or only the first.
+pub fn Dom.select(d: Dom, top: u32, text: str, only_first: bool) -> Vec<u32> fails { BadSelector } {
+    let s = Sheet {}
+    let ranges: Vec<(u32, u32)> = []
+    for one in split_outside(text, ',') {
+        let (from, _, _) = s.read_selector(one)?
+        ranges.push((from, s.parts.len().to_u32()))
+    }
+    let out: Vec<u32> = []
+    let n = d.after(top, top)
+    let k = Keys {}
+    while n != 0 {
+        if d.is_element(n) {
+            for (from, to) in ranges { if fits(d, s, k, n, from, to) { out.push(n); if only_first { return out }; break } }
+        }
+        n = d.after(n, top)
+    }
+    out
+}
+
+pub fn Dom.fits_text(d: Dom, n: u32, text: str) -> bool fails { BadSelector } {
+    let s = Sheet {}
+    let ranges: Vec<(u32, u32)> = []
+    for one in split_outside(text, ',') {
+        let (from, _, _) = s.read_selector(one)?
+        ranges.push((from, s.parts.len().to_u32()))
+    }
+    let k = Keys {}
+    for (from, to) in ranges { if fits(d, s, k, n, from, to) { return true } }
+    false
+}

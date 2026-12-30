@@ -1,0 +1,31 @@
+namespace capillary
+
+test "a cookies.txt is read, and written the same way" {
+    let all = read_cookies_text("# Netscape HTTP Cookie File\r\n.a.example\tTRUE\t/\tTRUE\t99\tn\tv=1\n#HttpOnly_b.example\tFALSE\t/x\tFALSE\t0\tm\t\nnonsense\n")
+    assert all.len() == 2
+    assert all[0].host == "a.example" && all[0].wide && all[0].secure && !all[0].hidden && all[0].until == 99 && all[0].value == "v=1"
+    assert all[1].host == "b.example" && !all[1].wide && all[1].hidden && all[1].path == "/x" && all[1].value == ""
+    assert cookies_text(all) == "# Netscape HTTP Cookie File\n.a.example\tTRUE\t/\tTRUE\t99\tn\tv=1\n#HttpOnly_b.example\tFALSE\t/x\tFALSE\t0\tm\t\n"
+}
+
+test "a choice allows its sites and those below, and no others" {
+    let c = read_choice(Choice { source: "zen", sites: ["github.com"] }.text())
+    assert c.source == "zen" && c.which == ""
+    assert c.allows("github.com") && c.allows("api.github.com")
+    assert !c.allows("notgithub.com") && !c.allows("github.com.evil.example") && !c.allows("com")
+    assert !read_choice("").allows("github.com") && read_choice("").source == "none"
+}
+
+test "sites as they are typed" {
+    assert site_typed("https://www.github.com/login")? == "github.com"
+    assert site_typed("all")? == "all"
+    let bad = try { let _ = site_typed("com")?; false } catch { Trouble { .. } => true }
+    assert bad
+}
+
+test "the usual profile" {
+    assert usual_profile("[Profile0]\nPath=a\nDefault=1\n[Install1]\nDefault=b\n") == "b"
+    assert usual_profile("[Profile1]\nDefault=1\nPath=c\n[Profile0]\nPath=a\n") == "c"
+    assert usual_profile("[Profile0]\nPath=a\n") == "a"
+    assert usual_profile("") == ""
+}

@@ -1,0 +1,1274 @@
+/// The cascade: from rules to one finished style for each element. Elements that come out the same share
+/// one, since a page of ten thousand elements rarely has more than a few hundred looks.
+namespace capillary
+
+@derive(Copy, Eq)
+pub enum Len { Auto, None, Px { v: f32 }, Pct { v: f32 }, Calc { at: u32 }, MinContent, MaxContent, FitContent }
+
+/// `px + pct%`, kept between two bounds.
+@derive(Copy)
+pub struct Sum { pub px: f32 = 0.0, pub pct: f32 = 0.0, pub low: f32 = -1000000000.0, pub high: f32 = 1000000000.0 }
+
+@derive(Copy, Eq)
+pub enum Display { None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, Row, RowGroup, Cell, Caption, ListItem }
+@derive(Copy, Eq)
+pub enum Position { Static, Relative, Absolute, Fixed, Sticky }
+@derive(Copy, Eq)
+pub enum Flow { Visible, Hidden, Scroll }
+@derive(Copy, Eq)
+pub enum Align { Auto, Normal, Start, Center, End, Stretch, Baseline, Between, Around, Evenly }
+@derive(Copy, Eq)
+pub enum Space { Normal, NoWrap, Pre, PreWrap, PreLine }
+@derive(Copy, Eq)
+pub enum Casing { Keep, Upper, Lower, Title }
+@derive(Copy, Eq)
+pub enum Face { Sans, Serif, Mono }
+@derive(Copy, Eq)
+pub enum Vertical { Baseline, Top, Middle, Bottom, Sub, Super }
+@derive(Copy, Eq)
+pub enum Marker { None, Disc, Circle, Square, Decimal, Alpha, Roman }
+
+@derive(Copy)
+pub struct Shadow { pub x: f32, pub y: f32, pub blur: f32, pub spread: f32, pub color: u32 }
+
+pub struct Track { pub min: Len, pub max: Len, pub fr: f32 }
+pub struct Tracks {
+    pub list: Vec<Track> = [],
+    /// The part of the list that repeats as often as it fits.
+    pub fill_from: u64 = 0,
+    pub fill_to: u64 = 0,
+    pub names: Vec<(str, i32)> = [],
+}
+pub struct Area { pub name: str, pub top: i32, pub left: i32, pub bottom: i32, pub right: i32 }
+
+pub struct Paint { pub from: u32, pub angle: f32, pub radial: bool, pub stops: Vec<(f32, u32)>, pub url: str }
+
+/// Everything about how an element looks. Colours are ARGB. In lists of four, the order is top, right,
+/// bottom, left.
+@derive(Copy)
+pub struct Style {
+    pub display: Display = .Inline,
+    pub position: Position = .Static,
+    pub float: i8 = 0,
+    pub clear: u8 = 0,
+    pub visible: bool = true,
+    pub flow_x: Flow = .Visible,
+    pub flow_y: Flow = .Visible,
+    pub border_box: bool = false,
+    pub space: Space = .Normal,
+    pub text_align: Align = .Start,
+    pub casing: Casing = .Keep,
+    pub underline: bool = false,
+    pub strike: bool = false,
+    pub ellipsis: bool = false,
+    pub break_words: bool = false,
+    pub break_all: bool = false,
+    pub marker: Marker = .Disc,
+    pub vertical: Vertical = .Baseline,
+    pub clamp: u8 = 0,
+    pub face: Face = .Serif,
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub size: f32 = 16.0,
+    /// In pixels, or below zero as a multiple of the size.
+    pub line: f32 = -1.2,
+    pub spacing: f32 = 0.0,
+    pub indent: Len = .Px { v: 0.0 },
+    pub color: u32 = 0xFF000000,
+    pub back: u32 = 0,
+    /// Into `Styles.paints`, plus one.
+    pub paint: u32 = 0,
+    /// 0 as it is, 1 cover, 2 contain, 3 stretched.
+    pub back_fit: u8 = 0,
+    pub back_once: bool = false,
+    /// Where the picture lies, and with `back_fit` 4 how large it is.
+    pub back_x: Len = .Px { v: 0.0 },
+    pub back_y: Len = .Px { v: 0.0 },
+    pub back_w: Len = .Auto,
+    pub back_h: Len = .Auto,
+    /// Into `Styles.paints`, plus one: only where this picture is opaque, the background shows.
+    pub mask: u32 = 0,
+    /// The background shows only through the letters.
+    pub in_letters: bool = false,
+    pub width: Len = .Auto,
+    pub height: Len = .Auto,
+    pub min_width: Len = .Auto,
+    pub min_height: Len = .Auto,
+    pub max_width: Len = .None,
+    pub max_height: Len = .None,
+    pub aspect: f32 = 0.0,
+    pub fit: u8 = 3,
+    pub margin: [Len; 4] = [.Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }],
+    pub padding: [Len; 4] = [.Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }],
+    pub inset: [Len; 4] = [.Auto, .Auto, .Auto, .Auto],
+    pub border: [f32; 4] = [3.0, 3.0, 3.0, 3.0],
+    pub border_on: [bool; 4] = [false, false, false, false],
+    pub border_color: [u32; 4] = [CURRENT, CURRENT, CURRENT, CURRENT],
+    pub radius: [Len; 4] = [.Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }, .Px { v: 0.0 }],
+    pub collapse: bool = false,
+    pub gap_cells: f32 = 2.0,
+    pub shadow: Shadow = Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: 0 },
+    pub opacity: f32 = 1.0,
+    pub z: i32 = 0,
+    pub has_z: bool = false,
+    pub shift_x: Len = .Px { v: 0.0 },
+    pub shift_y: Len = .Px { v: 0.0 },
+    pub column: bool = false,
+    pub reverse: bool = false,
+    pub wrap: bool = false,
+    pub grow: f32 = 0.0,
+    pub shrink: f32 = 1.0,
+    pub basis: Len = .Auto,
+    pub order: i32 = 0,
+    pub justify: Align = .Normal,
+    pub items: Align = .Normal,
+    pub lines: Align = .Normal,
+    pub own: Align = .Auto,
+    pub justify_items: Align = .Normal,
+    pub justify_own: Align = .Auto,
+    pub row_gap: Len = .Px { v: 0.0 },
+    pub column_gap: Len = .Px { v: 0.0 },
+    /// Into `Styles.tracks`, plus one.
+    pub columns: u32 = 0,
+    pub rows: u32 = 0,
+    pub auto_rows: u32 = 0,
+    pub auto_columns: u32 = 0,
+    /// Into `Styles.areas`, plus one.
+    pub areas: u32 = 0,
+    pub flow_columns: bool = false,
+    /// Start and end of column and row: a line, or 1000 and more for a span, or 0. A name stands in `area`.
+    pub cell: [i32; 4] = [0, 0, 0, 0],
+    /// Into `Styles.texts`, plus one.
+    pub area: u32 = 0,
+    pub content: u32 = 0,
+    pub no_pointer: bool = false,
+    /// The shape of the pointer, by its number on the desktop; 0 leaves it open.
+    pub cursor: u8 = 0,
+    pub fill: u32 = CURRENT,
+    /// The set of variables that hold here.
+    pub vars: u32 = 0,
+}
+
+/// Stands for the colour of the text. It is fully transparent, but not the colour `transparent`.
+pub const CURRENT: u32 = 0x00000001
+
+priv struct VarSet { above: u32, items: Vec<(u32, str)> }
+
+pub struct Styles {
+    pub list: Vec<Style> = [],
+    /// Which style each node has, and its `::before` and `::after`. 0 is none.
+    pub of: Vec<u32> = [],
+    pub before: Map<u32, u32> = Map.new<u32, u32>(),
+    pub after: Map<u32, u32> = Map.new<u32, u32>(),
+    pub sums: Vec<Sum> = [],
+    pub paints: Vec<Paint> = [],
+    pub tracks: Vec<Tracks> = [],
+    pub areas: Vec<Vec<Area>> = [],
+    pub texts: Vec<str> = [],
+    priv sets: Vec<VarSet> = [],
+    priv known: Map<u64, u32> = Map.new<u64, u32>(),
+    pub width: f32 = 1000.0,
+    pub height: f32 = 800.0,
+    pub root_size: f32 = 16.0,
+}
+
+pub const USER_SHEET: str = """
+@layer browser {
+html,body,div,p,section,article,aside,header,footer,main,nav,figure,figcaption,address,blockquote,center,dl,dt,dd,fieldset,form,h1,h2,h3,h4,h5,h6,hgroup,hr,legend,menu,ol,ul,pre,details,summary,search,dialog,optgroup{display:block}
+slot{display:contents} head,script,style,template,title,meta,link,base,noscript,datalist,area,param,source,track,dialog:not([open]),[hidden]:not([hidden=until-found]),audio:not([controls]),rp{display:none}
+option{display:none} details:not([open])>:not(summary){display:none}
+body{margin:8px} p,blockquote,figure,dl,ul,ol,menu,pre{margin:1em 0} blockquote,figure{margin-left:40px;margin-right:40px} dd{margin-left:40px}
+ul,ol,menu{padding-left:40px} ul{list-style:disc} ol{list-style:decimal} ul ul{list-style:circle} ul ul ul{list-style:square} li{display:list-item} ul ul,ol ul,ul ol,ol ol{margin:0} summary{display:block}
+h1{font-size:2em;margin:.67em 0} h2{font-size:1.5em;margin:.83em 0} h3{font-size:1.17em;margin:1em 0} h4{margin:1.33em 0} h5{font-size:.83em;margin:1.67em 0} h6{font-size:.67em;margin:2.33em 0}
+h1,h2,h3,h4,h5,h6,b,strong,th{font-weight:bold} i,em,cite,var,dfn,address{font-style:italic} code,kbd,samp,pre,tt{font-family:monospace;font-size:.9em} pre{white-space:pre}
+a:any-link{color:#0645ad;text-decoration:underline} u,ins{text-decoration:underline} s,del,strike{text-decoration:line-through} small{font-size:.83em} big{font-size:1.2em} sub{vertical-align:sub;font-size:.8em} sup{vertical-align:super;font-size:.8em} mark{background:#ff0;color:#000}
+table{display:table;border-spacing:2px;text-indent:0} tr{display:table-row} thead,tbody,tfoot{display:table-row-group} td,th{display:table-cell;padding:1px;vertical-align:middle} th{text-align:center} caption{display:table-caption;text-align:center} col,colgroup{display:none}
+hr{border-top:1px solid #999;margin:.5em 0} center{text-align:center} nobr{white-space:nowrap} fieldset{border:1px solid #999;padding:.35em .75em .6em;margin:0 2px} dialog{position:fixed;inset:0;margin:auto;border:1px solid #000;padding:1em;background:#fff;color:#000;width:fit-content;height:fit-content}
+img,svg,video,canvas,iframe,embed,object{display:inline-block} input,button,select,textarea{display:inline-block;font:13.3px sans-serif;letter-spacing:0;text-transform:none;text-indent:0;color:#000;box-sizing:border-box}
+input,textarea,select{border:1px solid #888;background:#fff;padding:1px 4px;border-radius:2px;white-space:pre} textarea{white-space:pre-wrap;font-family:monospace} select{padding-right:20px}
+button,input[type=submit],input[type=button],input[type=reset]{border:1px solid #888;background:#eee;padding:2px 7px;border-radius:3px;text-align:center;white-space:nowrap} button{white-space:normal}
+input[type=hidden]{display:none} input[type=checkbox],input[type=radio]{width:13px;height:13px;margin:3px;padding:0} input[type=radio]{border-radius:50%} input[type=range],input[type=color]{width:120px;height:16px} iframe{width:300px;height:150px;border:1px solid #ccc}
+}
+"""
+
+pub fn Styles.sum(s: Styles, l: Len) -> Sum {
+    match l {
+        .Px { v } => Sum { px: v },
+        .Pct { v } => Sum { pct: v },
+        .Calc { at } => s.sums[at.to_u64()],
+        _ => Sum {},
+    }
+}
+
+/// The length in pixels if percentages are of `base`, or NaN if it depends on what is not known.
+pub fn Styles.px(s: Styles, l: Len, base: f32) -> f32 {
+    match l {
+        .Px { v } => v,
+        .Pct { v } => base * v / 100.0,
+        .Calc { at } => {
+            let c = s.sums[at.to_u64()]
+            let v = if c.pct == 0.0 { c.px } else { c.px + base * c.pct / 100.0 }
+            if v != v { return if c.high < 100000000.0 && c.pct == 0.0 { c.high } else { v } }
+            std.num.max(std.num.min(v, c.high), c.low)
+        },
+        _ => std.f32.NAN,
+    }
+}
+
+pub fn or_zero(v: f32) -> f32 { if v != v { 0.0 } else { v } }
+
+// ---- values ----
+
+/// Splits off the function's name: `rgb(1, 2)` gives `rgb` and `1, 2`.
+priv fn call_of(v: str) -> (str, str) {
+    let at = v.find("(") catch { NotFound { .. } => return ("", v.clone()) }
+    if !v.ends_with(")") { return ("", v.clone()) }
+    (v[0..at].trim().ascii_lower_str(), v[at + 1..v.len() - 1].clone())
+}
+
+/// What lengths are measured by.
+@derive(Copy)
+priv struct Measure { size: f32, line: f32 }
+
+priv fn Styles.unit(s: Styles, n: f32, unit: str, m: Measure) -> Option<Sum> {
+    let px = match unit {
+        "px" => n, "" => if n == 0.0 { 0.0 } else { return .None },
+        "%" => return .Some(Sum { pct: n }),
+        "em" => n * m.size, "rem" => n * s.root_size,
+        "vw" | "dvw" | "svw" | "lvw" | "vi" | "cqw" | "cqi" => n * s.width / 100.0,
+        "vh" | "dvh" | "svh" | "lvh" | "vb" | "cqh" | "cqb" => n * s.height / 100.0,
+        "vmin" | "cqmin" => n * std.num.min(s.width, s.height) / 100.0, "vmax" | "cqmax" => n * std.num.max(s.width, s.height) / 100.0,
+        "ch" | "ex" => n * m.size * 0.55, "lh" => n * (if m.line < 0.0 { 0.0 - m.line * m.size } else { m.line }), "rlh" => n * 1.2 * s.root_size,
+        "pt" => n * 4.0 / 3.0, "pc" => n * 16.0, "in" => n * 96.0, "cm" => n * 37.8, "mm" => n * 3.78, "q" => n * 0.945,
+        _ => return .None,
+    }
+    .Some(Sum { px })
+}
+
+/// One operand of a sum. A bare number comes back in `px` with `plain` set.
+priv struct Term { sum: Sum, plain: bool }
+
+/// Reads `a + b * c` and the like. Moves `i` along.
+priv fn Styles.read_sum(s: Styles, b: [u8], mut i: u64, m: Measure, depth: u64) -> Option<Term> {
+    if depth > 20 { return .None }
+    let .Some(total) = s.read_product(b, mut i, m, depth) else { return .None }
+    while true {
+        while i < b.len() && b[i] <= ' ' { i += 1 }
+        if i >= b.len() || (b[i] != '+' && b[i] != '-') { break }
+        let sign: f32 = if b[i] == '-' { -1.0 } else { 1.0 }
+        i += 1
+        let .Some(t) = s.read_product(b, mut i, m, depth) else { return .None }
+        total.sum.px += sign * t.sum.px
+        total.sum.pct += sign * t.sum.pct
+        if t.sum.low > -100000000.0 && sign > 0.0 { total.sum.low = t.sum.low + total.sum.px - t.sum.px }
+        if t.sum.high < 100000000.0 && sign > 0.0 { total.sum.high = t.sum.high + total.sum.px - t.sum.px }
+        total.plain = total.plain && t.plain
+    }
+    .Some(total)
+}
+
+priv fn Styles.read_product(s: Styles, b: [u8], mut i: u64, m: Measure, depth: u64) -> Option<Term> {
+    let .Some(total) = s.read_term(b, mut i, m, depth) else { return .None }
+    while true {
+        let k = i
+        while k < b.len() && b[k] <= ' ' { k += 1 }
+        if k >= b.len() || (b[k] != '*' && b[k] != '/') { break }
+        let divide = b[k] == '/'
+        i = k + 1
+        let .Some(t) = s.read_term(b, mut i, m, depth) else { return .None }
+        let (value, factor) = if total.plain && !divide { (t, total.sum.px) } else { (total, if divide { 1.0 / t.sum.px } else { t.sum.px }) }
+        total = Term { sum: Sum { px: value.sum.px * factor, pct: value.sum.pct * factor }, plain: value.plain }
+        if value.sum.low > -100000000.0 && factor > 0.0 { total.sum.low = value.sum.low * factor }
+        if value.sum.high < 100000000.0 && factor > 0.0 { total.sum.high = value.sum.high * factor }
+    }
+    .Some(total)
+}
+
+priv fn Styles.read_term(s: Styles, b: [u8], mut i: u64, m: Measure, depth: u64) -> Option<Term> {
+    while i < b.len() && b[i] <= ' ' { i += 1 }
+    if i >= b.len() { return .None }
+    let start = i
+    let c = b[i]
+    if c == '(' {
+        let end = skip_one(b, i)
+        let k: u64 = 0
+        let t = s.read_sum(b[i + 1..std.num.max(end, i + 2) - 1], mut k, m, depth + 1)
+        i = end
+        return t
+    }
+    if (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' {
+        i += 1
+        while i < b.len() && ((b[i] >= '0' && b[i] <= '9') || b[i] == '.' || b[i] == '%' || (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z')) { i += 1 }
+        let (n, unit) = number_and_unit(text_of(b[start..i]))
+        if n != n { return .None }
+        if unit.is_empty() { return .Some(Term { sum: Sum { px: n }, plain: true }) }
+        let .Some(sum) = s.unit(n, unit, m) else { return .None }
+        return .Some(Term { sum, plain: false })
+    }
+    while i < b.len() && b[i] != '(' && b[i] > ' ' { i += 1 }
+    let name = text_of(b[start..i]).ascii_lower_str()
+    if i >= b.len() || b[i] != '(' { return if name == "pi" { .Some(Term { sum: Sum { px: 3.14159 }, plain: true }) } else { .None } }
+    let end = skip_one(b, i)
+    let inner = text_of(b[i + 1..std.num.max(end, i + 2) - 1])
+    i = end
+    let args: Vec<Term> = []
+    for a in split_outside(inner, ',') {
+        let k: u64 = 0
+        let .Some(t) = s.read_sum(a, mut k, m, depth + 1) else { if name == "clamp" || name == "min" || name == "max" || name == "calc" { return .None } else { continue } }
+        args.push(t)
+    }
+    if args.is_empty() { return .None }
+    match name {
+        "calc" | "" => .Some(args[0]),
+        "min" | "max" => {
+            // What depends on the parent goes first, and what doesn't bounds it.
+            let base = args[0]
+            for a in args { if a.sum.pct != 0.0 { base = a; break } }
+            let bound = std.f32.NAN
+            for a in args { if a.sum.pct == 0.0 { bound = if bound != bound { a.sum.px } else if name == "min" { std.num.min(bound, a.sum.px) } else { std.num.max(bound, a.sum.px) } } }
+            if base.sum.pct == 0.0 { return .Some(Term { sum: Sum { px: bound }, plain: base.plain }) }
+            if bound == bound { if name == "min" { base.sum.high = std.num.min(base.sum.high, bound) } else { base.sum.low = std.num.max(base.sum.low, bound) } }
+            .Some(base)
+        },
+        "clamp" => {
+            if args.len() < 3 { return .None }
+            let v = args[1]
+            if v.sum.pct == 0.0 { v.sum.px = std.num.max(std.num.min(v.sum.px, args[2].sum.px), args[0].sum.px) } else {
+                if args[0].sum.pct == 0.0 { v.sum.low = args[0].sum.px }
+                if args[2].sum.pct == 0.0 { v.sum.high = args[2].sum.px }
+            }
+            .Some(v)
+        },
+        "round" | "mod" | "rem" => {
+            let v = args[0]
+            let step = if args.len() > 1 { args[1].sum.px } else { 1.0f32 }
+            if v.sum.pct != 0.0 || step == 0.0 { return .Some(v) }
+            let k = v.sum.px / step
+            let way = if name != "round" { if name == "mod" { "down" } else { "to-zero" } } else { split_outside(inner, ',')[0].trim() }
+            let whole = match way { "up" => 0.0 - std.f32.floor(0.0 - k), "down" => std.f32.floor(k), "to-zero" => if k < 0.0 { 0.0 - std.f32.floor(0.0 - k) } else { std.f32.floor(k) }, _ => std.f32.floor(k + 0.5) }
+            v.sum.px = if name == "round" { whole * step } else { v.sum.px - whole * step }
+            .Some(v)
+        },
+        "abs" => { let v = args[0]; if v.sum.pct == 0.0 && v.sum.px < 0.0 { v.sum.px = 0.0 - v.sum.px }; .Some(v) },
+        "sign" => { let v = args[0].sum.px; .Some(Term { sum: Sum { px: if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } }, plain: true }) },
+        _ => .None,
+    }
+}
+
+priv fn Styles.len(mut s: Styles, v: str, m: Measure) -> Option<Len> {
+    let low = v.trim().ascii_lower_str()
+    match low {
+        "auto" | "normal" => return .Some(.Auto), "none" => return .Some(.None), "0" => return .Some(.Px { v: 0.0 }),
+        "min-content" => return .Some(.MinContent), "max-content" => return .Some(.MaxContent), "fit-content" | "-webkit-fit-content" => return .Some(.FitContent),
+        "-webkit-fill-available" | "stretch" => return .Some(.Pct { v: 100.0 }),
+        "thin" => return .Some(.Px { v: 1.0 }), "medium" => return .Some(.Px { v: 3.0 }), "thick" => return .Some(.Px { v: 5.0 }),
+        _ => {},
+    }
+    let i: u64 = 0
+    let .Some(t) = s.read_sum(low, mut i, m, 0) else { return .None }
+    if t.plain { return if low.contains("(") { .Some(.Px { v: t.sum.px }) } else { .None } }
+    if t.sum.low < -100000000.0 && t.sum.high > 100000000.0 {
+        if t.sum.pct == 0.0 { return .Some(.Px { v: t.sum.px }) }
+        if t.sum.px == 0.0 { return .Some(.Pct { v: t.sum.pct }) }
+    }
+    s.sums.push(t.sum)
+    .Some(.Calc { at: (s.sums.len() - 1).to_u32() })
+}
+
+priv fn Styles.pixels(mut s: Styles, v: str, m: Measure) -> Option<f32> {
+    match s.len(v, m) { .Some(.Px { v: n }) => .Some(n), _ => .None }
+}
+
+priv fn channel(v: str, full: f32) -> f32 {
+    let i: u64 = 0
+    let s = Styles {}
+    let .Some(t) = s.read_sum(v, mut i, Measure { size: 16.0, line: 16.0 }, 0) else { return 0.0 }
+    if t.sum.pct != 0.0 { t.sum.pct / 100.0 * full } else { t.sum.px }
+}
+
+priv fn byte_of(v: f32) -> u32 { std.num.clamp(std.f32.round(or_zero(v)), 0.0, 255.0).to_u32() }
+
+pub fn argb(a: f32, r: f32, g: f32, b: f32) -> u32 { byte_of(a * 255.0) << 24 | byte_of(r) << 16 | byte_of(g) << 8 | byte_of(b) }
+
+priv fn from_linear(v: f32) -> f32 {
+    let c = std.num.clamp(or_zero(v), 0.0, 1.0)
+    255.0 * (if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c.to_f64(), 1.0 / 2.4).to_f32() - 0.055 })
+}
+
+priv fn digit_pair(d: Vec<u32>, i: u64) -> u32 { d[i * 2] * 16 + d[i * 2 + 1] }
+
+priv fn hue_part(h: f32, o: f32, q: f32) -> f32 {
+    let t = h - std.f32.floor(h)
+    255.0 * (if t < 1.0 / 6.0 { o + (q - o) * 6.0 * t } else if t < 0.5 { q } else if t < 2.0 / 3.0 { o + (q - o) * (2.0 / 3.0 - t) * 6.0 } else { o })
+}
+
+/// Reads a colour as ARGB. `CURRENT` stands for the colour of the text.
+pub fn read_color(v: str) -> Option<u32> {
+    let low = v.trim().ascii_lower_str()
+    match low { "" => return .None, "transparent" => return .Some(0), "currentcolor" => return .Some(CURRENT), "canvas" | "field" => return .Some(0xFFFFFFFF), "canvastext" | "fieldtext" | "buttontext" => return .Some(0xFF000000), _ => {} }
+    let b: [u8] = low
+    if b[0] == '#' {
+        let digits: Vec<u32> = []
+        for c in b[1..b.len()] {
+            digits.push(if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() } else { return .None })
+        }
+        return match digits.len() {
+            3 | 4 => .Some((if digits.len() == 4 { digits[3] * 17 } else { 255u32 }) << 24 | digits[0] * 17 << 16 | digits[1] * 17 << 8 | digits[2] * 17),
+            6 => .Some(0xFF000000 | digit_pair(digits, 0) << 16 | digit_pair(digits, 1) << 8 | digit_pair(digits, 2)),
+            8 => .Some(digit_pair(digits, 3) << 24 | digit_pair(digits, 0) << 16 | digit_pair(digits, 1) << 8 | digit_pair(digits, 2)),
+            _ => .None,
+        }
+    }
+    let (name, inner) = call_of(low)
+    if name.is_empty() {
+        if svg.lookup_named_color(b, svg.Span { start: 0, end: b.len() }) is .Some(c) { return .Some(0xFF000000 | c.r.to_u32() << 16 | c.g.to_u32() << 8 | c.b.to_u32()) }
+        return .None
+    }
+    if name == "light-dark" { return read_color(split_outside(inner, ',')[0]) }
+    if name == "color-mix" {
+        let parts = split_outside(inner, ',')
+        if parts.len() < 3 { return .None }
+        let colors: Vec<(u32, f32)> = []
+        for p in parts.view_of()[1..3] {
+            let share = std.f32.NAN
+            let text = ""
+            for w in split_outside(p, ' ') { if w.ends_with("%") { share = number_and_unit(w).0 / 100.0 } else { if !text.is_empty() { text.push(" ") }; text.push(w) } }
+            let .Some(c) = read_color(text) else { return .None }
+            colors.push((c, share))
+        }
+        let first = colors[0].1
+        if first != first { first = if colors[1].1 != colors[1].1 { 0.5 } else { 1.0 - colors[1].1 } }
+        if colors[0].0 == CURRENT || colors[1].0 == CURRENT { return .Some(if first >= 0.5 { colors[0].0 } else { colors[1].0 }) }
+        return .Some(mix(colors[1].0, colors[0].0, first))
+    }
+    let words = inner.replace(",", " ").replace("/", " ")
+    let p = split_outside(words, ' ')
+    if p.len() > 0 && p[0] == "from" { return .None }
+    if name == "color" && p.len() >= 4 {
+        let a = if p.len() > 4 { channel(p[4], 1.0) } else { 1.0 }
+        return .Some(argb(a, channel(p[1], 1.0) * 255.0, channel(p[2], 1.0) * 255.0, channel(p[3], 1.0) * 255.0))
+    }
+    if p.len() < 3 { return .None }
+    let a = if p.len() > 3 { channel(p[3], 1.0) } else { 1.0 }
+    match name {
+        "rgb" | "rgba" => .Some(argb(a, channel(p[0], 255.0), channel(p[1], 255.0), channel(p[2], 255.0))),
+        "hsl" | "hsla" => {
+            let h = or_zero(number_and_unit(p[0]).0) / 360.0
+            let (sat, light) = (or_zero(number_and_unit(p[1]).0) / 100.0, or_zero(number_and_unit(p[2]).0) / 100.0)
+            let q = if light < 0.5 { light * (1.0 + sat) } else { light + sat - light * sat }
+            let o = 2.0 * light - q
+            .Some(argb(a, hue_part(h + 1.0 / 3.0, o, q), hue_part(h, o, q), hue_part(h - 1.0 / 3.0, o, q)))
+        },
+        "oklch" | "oklab" => {
+            let l = channel(p[0], 1.0)
+            let (x, y) = if name == "oklab" { (channel(p[1], 0.4), channel(p[2], 0.4)) } else {
+                let chroma = channel(p[1], 0.4)
+                let turn = (or_zero(number_and_unit(p[2]).0) * 0.0174533).to_f64()
+                (chroma * std.f64.cos(turn).to_f32(), chroma * std.f64.sin(turn).to_f32())
+            }
+            let l1 = l + 0.3963378 * x + 0.2158038 * y
+            let m1 = l - 0.1055613 * x - 0.0638542 * y
+            let s1 = l - 0.0894842 * x - 1.2914855 * y
+            let (lc, mc, sc) = (l1 * l1 * l1, m1 * m1 * m1, s1 * s1 * s1)
+            .Some(argb(a, from_linear(4.0767417 * lc - 3.3077116 * mc + 0.2309699 * sc), from_linear(-1.268438 * lc + 2.6097574 * mc - 0.3413194 * sc), from_linear(-0.0041961 * lc - 0.7034186 * mc + 1.7076147 * sc)))
+        },
+        _ => .None,
+    }
+}
+
+/// `share` of `b` over the rest of `a`, for ARGB colours.
+pub fn mix(a: u32, b: u32, share: f32) -> u32 {
+    let (wa, wb) = ((a >> 24).to_f32() / 255.0 * (1.0 - share), (b >> 24).to_f32() / 255.0 * share)
+    let alpha = wa + wb
+    if alpha <= 0.0 { return 0 }
+    argb(alpha, ((a >> 16 & 255).to_f32() * wa + (b >> 16 & 255).to_f32() * wb) / alpha, ((a >> 8 & 255).to_f32() * wa + (b >> 8 & 255).to_f32() * wb) / alpha, ((a & 255).to_f32() * wa + (b & 255).to_f32() * wb) / alpha)
+}
+
+priv fn align_of(v: str) -> Align {
+    let low = v.trim().ascii_lower_str()
+    let w = if low.starts_with("safe ") { low[5..low.len()].clone() } else if low.starts_with("unsafe ") { low[7..low.len()].clone() } else { low }
+    match w {
+        "auto" => .Auto, "start" | "flex-start" | "left" | "self-start" => .Start, "center" | "-webkit-center" => .Center, "end" | "flex-end" | "right" | "self-end" => .End,
+        "stretch" => .Stretch, "baseline" | "first baseline" | "last baseline" => .Baseline, "space-between" => .Between, "space-around" => .Around, "space-evenly" => .Evenly,
+        _ => .Normal,
+    }
+}
+
+priv fn grid_line(v: str) -> i32 {
+    let t = v.trim()
+    if t.starts_with("span") { return 1000 + std.num.max(small_int(t[4..t.len()].trim()), 1) }
+    small_int(t)
+}
+
+/// `1 / span 2` as two numbers.
+priv fn grid_span(v: str) -> (i32, i32) {
+    let p = split_outside(v, '/')
+    (grid_line(p[0]), if p.len() > 1 { grid_line(p[1]) } else { 0 })
+}
+
+priv fn Styles.read_tracks(mut s: Styles, v: str, m: Measure) -> u32 {
+    let t = Tracks {}
+    s.add_tracks(v, m, mut t)
+    if t.list.is_empty() { return 0 }
+    s.tracks.push(move t)
+    s.tracks.len().to_u32()
+}
+
+priv fn Styles.add_tracks(mut s: Styles, v: str, m: Measure, mut t: Tracks) {
+    for w in split_outside(v, ' ') {
+        if t.list.len() > 500 { return }
+        if w.starts_with("[") {
+            let names = split_outside(w[1..w.len() - 1].clone(), ' ')
+            let line = t.list.len().to_i32() + 1
+            for name in names { t.names.push((name.clone(), line)) }
+            continue
+        }
+        let (name, inner) = call_of(w)
+        if name == "repeat" {
+            let at = inner.find(",") ?? inner.len()
+            if at == inner.len() { continue }
+            let what = inner[at + 1..inner.len()].trim()
+            let count = inner[0..at].trim()
+            if count == "auto-fill" || count == "auto-fit" {
+                t.fill_from = t.list.len()
+                s.add_tracks(what, m, mut t)
+                t.fill_to = t.list.len()
+            } else { for _ in 0..std.num.clamp(small_int(count), 0, 200) { s.add_tracks(what, m, mut t) } }
+            continue
+        }
+        if name == "minmax" {
+            let p = split_outside(inner, ',')
+            if p.len() < 2 { continue }
+            let min = s.len(p[0], m) ?? .Auto
+            t.list.push(if p[1].ends_with("fr") { Track { min, max: .Auto, fr: or_zero(number_and_unit(p[1]).0) } } else { Track { min, max: s.len(p[1], m) ?? .Auto, fr: 0.0 } })
+            continue
+        }
+        if name == "fit-content" { t.list.push(Track { min: .Auto, max: .Auto, fr: 0.0 }); continue }
+        if w.ends_with("fr") { t.list.push(Track { min: .Auto, max: .Auto, fr: or_zero(number_and_unit(w).0) }); continue }
+        if s.len(w, m) is .Some(l) { t.list.push(Track { min: l, max: l, fr: 0.0 }) }
+    }
+}
+
+priv fn Styles.read_areas(mut s: Styles, v: str) -> u32 {
+    let out: Vec<Area> = []
+    let row: i32 = 1
+    for line in split_outside(v, ' ') {
+        if !line.starts_with("\"") && !line.starts_with("'") { continue }
+        let column: i32 = 1
+        let names = split_outside(unquote(line), ' ')
+        for name in names {
+            let known = false
+            for a in mut out { if a.name == name { a.bottom = std.num.max(a.bottom, row + 1); a.right = std.num.max(a.right, column + 1); known = true } }
+            if !known && !name.starts_with(".") { out.push(Area { name: name.clone(), top: row, left: column, bottom: row + 1, right: column + 1 }) }
+            column += 1
+        }
+        row += 1
+    }
+    if out.is_empty() { return 0 }
+    s.areas.push(move out)
+    s.areas.len().to_u32()
+}
+
+priv fn Styles.text(mut s: Styles, t: str) -> u32 {
+    s.texts.push(t.clone())
+    s.texts.len().to_u32()
+}
+
+priv fn is_place(w: str) -> bool {
+    match w { "center" | "left" | "right" | "top" | "bottom" | "auto" => return true, _ => {} }
+    if w.starts_with("calc(") { return true }
+    let (v, unit) = number_and_unit(w)
+    v == v && (v == 0.0 || unit == "%" || unit == "px" || unit == "em" || unit == "rem")
+}
+
+priv fn Styles.back_place(mut s: Styles, mut t: Style, words: Vec<str>, m: Measure) {
+    let (x, y): (Len, Len) = (.Pct { v: 50.0 }, .Pct { v: 50.0 })
+    let (has_x, has_y) = (false, false)
+    for w in words {
+        match w {
+            "left" => { x = .Pct { v: 0.0 }; has_x = true },
+            "right" => { x = .Pct { v: 100.0 }; has_x = true },
+            "top" => { y = .Pct { v: 0.0 }; has_y = true },
+            "bottom" => { y = .Pct { v: 100.0 }; has_y = true },
+            "center" => if !has_x { has_x = true } else { has_y = true },
+            _ => { let l = s.len(w, m) ?? Len.Px { v: 0.0 }; if !has_x { x = l; has_x = true } else if !has_y { y = l; has_y = true } },
+        }
+    }
+    t.back_x = x
+    t.back_y = y
+}
+
+priv fn Styles.back_size(mut s: Styles, mut t: Style, words: Vec<str>, m: Measure) {
+    if words.is_empty() { return }
+    t.back_fit = if words[0] == "cover" { 1 } else if words[0] == "contain" { 2 } else { 4 }
+    if t.back_fit != 4 { return }
+    t.back_w = s.len(words[0], m) ?? Len.Auto
+    t.back_h = if words.len() > 1 { s.len(words[1], m) ?? Len.Auto } else { .Auto }
+    if t.back_w == .Auto && t.back_h == .Auto { t.back_fit = 0 }
+}
+
+/// Reads a gradient or `url()`.
+priv fn Styles.read_paint(mut s: Styles, v: str, m: Measure) -> u32 {
+    let (name, inner) = call_of(v.trim())
+    if name == "url" {
+        s.paints.push(Paint { from: 0, angle: 0.0, radial: false, stops: [], url: unquote(inner.trim()) })
+        return s.paints.len().to_u32()
+    }
+    if name == "image-set" || name == "-webkit-image-set" { return s.read_paint(split_outside(split_outside(inner, ',')[0], ' ')[0], m) }
+    if !name.ends_with("gradient") || name.contains("conic") { return 0 }
+    let p = Paint { from: 0, angle: 180.0, radial: name.contains("radial"), stops: [], url: "" }
+    let first = true
+    for one in split_outside(inner, ',') {
+        if first {
+            first = false
+            let low = one.ascii_lower_str()
+            let cut = low.find(" in ") ?? low.len()
+            let head = low[0..cut].trim()
+            match head {
+                "to top" => { p.angle = 0.0; continue }, "to right" => { p.angle = 90.0; continue }, "to bottom" => continue, "to left" => { p.angle = 270.0; continue },
+                "to top right" | "to right top" => { p.angle = 45.0; continue }, "to bottom right" | "to right bottom" => { p.angle = 135.0; continue },
+                "to bottom left" | "to left bottom" => { p.angle = 225.0; continue }, "to top left" | "to left top" => { p.angle = 315.0; continue },
+                _ => {},
+            }
+            let (n, unit) = number_and_unit(head)
+            if n == n && (unit == "deg" || unit == "turn" || unit == "rad") { p.angle = match unit { "turn" => n * 360.0, "rad" => n * 57.29578, _ => n }; continue }
+            if p.radial && (low.contains("at ") || low.starts_with("circle") || low.starts_with("ellipse") || low.starts_with("closest") || low.starts_with("farthest")) { continue }
+        }
+        let words = split_outside(one, ' ')
+        if words.is_empty() { continue }
+        let place = std.f32.NAN
+        let text = ""
+        for w in words { if (w.ends_with("%") || w.ends_with("px")) && !text.is_empty() { if place != place && w.ends_with("%") { place = number_and_unit(w).0 / 100.0 } } else { if !text.is_empty() { text.push(" ") }; text.push(w) } }
+        if read_color(text) is .Some(c) { p.stops.push((place, c)) }
+    }
+    if p.stops.is_empty() { return 0 }
+    // Colours without a place spread evenly between their neighbours.
+    let n = p.stops.len()
+    if p.stops[0].0 != p.stops[0].0 { p.stops[0].0 = 0.0 }
+    if p.stops[n - 1].0 != p.stops[n - 1].0 { p.stops[n - 1].0 = 1.0 }
+    let i: u64 = 1
+    while i < n {
+        if p.stops[i].0 != p.stops[i].0 {
+            let k = i
+            while p.stops[k].0 != p.stops[k].0 { k += 1 }
+            let (a, z) = (p.stops[i - 1].0, p.stops[k].0)
+            for j in i..k { p.stops[j].0 = a + (z - a) * (j - i + 1).to_f32() / (k - i + 1).to_f32() }
+        }
+        i += 1
+    }
+    s.paints.push(move p)
+    s.paints.len().to_u32()
+}
+
+// ---- declarations ----
+
+/// Sets the sides in `sides` from one to four values.
+priv fn Styles.read_box(mut s: Styles, v: str, m: Measure, now: [Len; 4]) -> [Len; 4] {
+    let out = now
+    let got: Vec<Len> = []
+    for w in split_outside(v, ' ') { if s.len(w, m) is .Some(l) { got.push(l) } else { return now } }
+    let n = got.len()
+    if n == 0 || n > 4 { return now }
+    out[0] = got[0]
+    out[1] = got[side_at(n, 1)]
+    out[2] = got[side_at(n, 2)]
+    out[3] = got[side_at(n, 3)]
+    out
+}
+
+priv fn is_line_style(v: str) -> bool { match v { "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => true, _ => false } }
+
+priv fn Styles.read_border(mut s: Styles, mut t: Style, v: str, sides: [u64], m: Measure) {
+    let width: f32 = 3.0
+    let on = false
+    let color = CURRENT
+    for w in split_outside(v, ' ') {
+        let low = w.ascii_lower_str()
+        if is_line_style(low) { on = true } else if low == "none" || low == "hidden" { on = false } else if read_color(w) is .Some(c) { color = c } else if s.pixels(w, m) is .Some(n) { width = n }
+    }
+    for k in sides { t.border[k] = width; t.border_on[k] = on; t.border_color[k] = color }
+}
+
+/// Which of `n` words one side takes.
+priv fn side_at(n: u64, side: u64) -> u64 {
+    if side < n { return side }
+    if side == 3 && n >= 2 { 1 } else { 0 }
+}
+
+/// The value for each of four sides out of one to four words.
+priv fn side_word(words: Vec<str>, side: u64) -> str { words[side_at(words.len(), side)].clone() }
+
+priv fn face_of(v: str) -> Face {
+    for f in split_outside(v, ',') {
+        let low = unquote(f).ascii_lower_str()
+        if low.contains("mono") || low == "courier" || low == "courier new" || low == "consolas" || low == "menlo" || low == "monaco" { return .Mono }
+        if low == "serif" || low == "times" || low == "times new roman" || low == "georgia" || low.contains(" serif") || low == "ui-serif" { return .Serif }
+        if low.contains("sans") || low == "arial" || low == "helvetica" || low == "system-ui" || low == "verdana" || low == "-apple-system" || low == "inter" || low == "roboto" { return .Sans }
+    }
+    .Sans
+}
+
+priv fn Styles.font_size(mut s: Styles, v: str, above: f32) -> f32 {
+    match v.trim().ascii_lower_str() {
+        "xx-small" => 9.0, "x-small" => 10.0, "small" => 13.0, "medium" => 16.0, "large" => 18.0, "x-large" => 24.0, "xx-large" => 32.0,
+        "smaller" => above / 1.2, "larger" => above * 1.2,
+        _ => match s.len(v, Measure { size: above, line: -1.2 }) {
+            .Some(l) => { let px = s.px(l, above); if px == px && px >= 0.0 { std.num.min(px, 2000.0) } else { above } },
+            .None => above,
+        },
+    }
+}
+
+priv fn read_weight(v: str, now: bool) -> bool {
+    match v.trim().ascii_lower_str() { "bold" | "bolder" => true, "normal" | "lighter" => false, o => { let n = small_int(o); if n > 0 { n >= 600 } else { now } } }
+}
+
+priv fn Styles.read_line(mut s: Styles, v: str, size: f32) -> f32 {
+    let (n, unit) = number_and_unit(v.trim())
+    if n == n && unit.is_empty() { return 0.0 - std.num.max(n, 0.01) }
+    if v.trim() == "normal" { return -1.2 }
+    if s.len(v, Measure { size, line: -1.2 }) is .Some(l) { let px = s.px(l, size); if px == px { return px } }
+    -1.2
+}
+
+priv fn flow_of(v: str) -> Flow { match v { "hidden" | "clip" => .Hidden, "auto" | "scroll" | "overlay" => .Scroll, _ => .Visible } }
+
+/// Applies one declaration. `up` is the style of the parent.
+priv fn Styles.apply(mut s: Styles, mut t: Style, up: Style, prop: Prop, value: str) {
+    let low = value.ascii_lower_str()
+    if low == "inherit" || ((low == "unset" || low == "revert" || low == "revert-layer") && prop == .Color) { s.take(mut t, up, prop); return }
+    if low == "initial" || low == "unset" || low == "revert" || low == "revert-layer" { let plain = Style {}; s.take(mut t, plain, prop); return }
+    let m = Measure { size: t.size, line: t.line }
+    match prop {
+        .Color => if read_color(value) is .Some(c) { t.color = if c == CURRENT { up.color } else { c } },
+        .BackgroundColor => if read_color(value) is .Some(c) { t.back = c },
+        .Background => {
+            t.in_letters = low.ends_with(" text")
+            t.back = 0
+            t.paint = 0
+            t.back_fit = 0
+            t.back_once = false
+            t.back_x = .Px { v: 0.0 }
+            t.back_y = .Px { v: 0.0 }
+            let layers = split_outside(value, ',')
+            for l in layers {
+                // Position and size stand together: `0 -20px / 50px 50px`.
+                let place: Vec<str> = []
+                let size: Vec<str> = []
+                let sizing = false
+                for w in split_outside(l.replace("/", if l.contains("url(") || l.contains("gradient(") { "/" } else { " / " }), ' ') {
+                    if w == "/" { sizing = true; continue }
+                    if is_place(w) { if sizing { size.push(w.clone()) } else { place.push(w.clone()) } }
+                    if w.contains("(") && t.paint == 0 { t.paint = s.read_paint(w, m) }
+                    if read_color(w) is .Some(c) { t.back = c }
+                    if w == "no-repeat" { t.back_once = true }
+                    if w == "cover" { t.back_fit = 1 }
+                    if w == "contain" { t.back_fit = 2 }
+                }
+                if !place.is_empty() && t.paint != 0 { s.back_place(mut t, place, m) }
+                if !size.is_empty() { s.back_size(mut t, size, m) }
+            }
+        },
+        .BackgroundClip => t.in_letters = low == "text",
+        .BackgroundImage => t.paint = if low == "none" { 0 } else { s.read_paint(split_outside(value, ',')[0], m) },
+        .BackgroundSize => t.back_fit = if low.starts_with("cover") { 1 } else if low.starts_with("contain") { 2 } else { s.back_size(mut t, split_outside(split_outside(low, ',')[0], ' '), m); t.back_fit },
+        .BackgroundRepeat => t.back_once = low.contains("no-repeat"),
+        .BackgroundPosition => s.back_place(mut t, split_outside(split_outside(low, ',')[0], ' '), m),
+        .Mask => { t.mask = 0; if low != "none" { for w in split_outside(split_outside(value, ',')[0], ' ') { if w.contains("url(") { t.mask = s.read_paint(w, m) } } } },
+        .Display => t.display = match low {
+            "none" => .None, "contents" => .Contents, "block" | "flow-root" | "-webkit-box" | "block flow" => .Block, "inline" => .Inline, "inline-block" | "-webkit-inline-box" => .InlineBlock, "flex" | "-webkit-flex" => .Flex, "inline-flex" => .InlineFlex,
+            "grid" => .Grid, "inline-grid" => .InlineGrid, "table" => .Table, "inline-table" => .InlineTable, "table-row" => .Row, "table-row-group" | "table-header-group" | "table-footer-group" => .RowGroup,
+            "table-cell" => .Cell, "table-caption" => .Caption, "list-item" => .ListItem, _ => t.display,
+        },
+        .Position => t.position = match low { "relative" => .Relative, "absolute" => .Absolute, "fixed" => .Fixed, "sticky" | "-webkit-sticky" => .Sticky, _ => .Static },
+        .Float => t.float = match low { "left" | "inline-start" => -1, "right" | "inline-end" => 1, _ => 0 },
+        .Clear => t.clear = match low { "left" => 1, "right" => 2, "both" => 3, _ => 0 },
+        .Visibility => t.visible = low == "visible",
+        .Opacity => { let (n, unit) = number_and_unit(low); if n == n { t.opacity = std.num.clamp(if unit == "%" { n / 100.0 } else { n }, 0.0, 1.0) } },
+        .Overflow => { let w = split_outside(low, ' '); t.flow_x = flow_of(w[0]); t.flow_y = flow_of(w[w.len() - 1]) },
+        .OverflowX => t.flow_x = flow_of(low),
+        .OverflowY => t.flow_y = flow_of(low),
+        .BoxSizing => t.border_box = low == "border-box",
+        .WhiteSpace => t.space = match low { "nowrap" => .NoWrap, "pre" => .Pre, "pre-wrap" | "break-spaces" => .PreWrap, "pre-line" => .PreLine, _ => .Normal },
+        .TextAlign => t.text_align = align_of(low),
+        .TextTransform => t.casing = match low { "uppercase" => .Upper, "lowercase" => .Lower, "capitalize" => .Title, _ => .Keep },
+        .TextDecoration => { t.underline = low.contains("underline"); t.strike = low.contains("line-through") },
+        .TextOverflow => t.ellipsis = low == "ellipsis",
+        .OverflowWrap => t.break_words = low != "normal",
+        .WordBreak => { t.break_all = low == "break-all"; if low == "break-word" { t.break_words = true } },
+        .LineClamp => t.clamp = std.num.clamp(small_int(low), 0, 200).to_u8(),
+        .ListStyle => for w in split_outside(low, ' ') {
+            match w { "none" => t.marker = .None, "disc" => t.marker = .Disc, "circle" => t.marker = .Circle, "square" => t.marker = .Square, "decimal" | "decimal-leading-zero" => t.marker = .Decimal, "lower-alpha" | "lower-latin" | "upper-alpha" | "upper-latin" => t.marker = .Alpha, "lower-roman" | "upper-roman" => t.marker = .Roman, _ => {} }
+        },
+        .VerticalAlign => t.vertical = match low { "top" | "text-top" => .Top, "middle" => .Middle, "bottom" | "text-bottom" => .Bottom, "sub" => .Sub, "super" => .Super, _ => .Baseline },
+        .FontSize => t.size = s.font_size(value, up.size),
+        .FontFamily => t.face = face_of(value),
+        .FontWeight => t.bold = read_weight(low, t.bold),
+        .FontStyle => t.italic = low.starts_with("italic") || low.starts_with("oblique"),
+        .Font => {
+            t.bold = false
+            t.italic = false
+            t.line = -1.2
+            let words = split_outside(value, ' ')
+            for i in 0..words.len() {
+                let w = words[i].ascii_lower_str()
+                if w == "italic" || w == "oblique" { t.italic = true; continue }
+                if w == "bold" || w == "bolder" || (small_int(w) >= 100 && number_and_unit(w).1.is_empty()) { t.bold = read_weight(w, false); continue }
+                if w == "normal" || w == "lighter" || w == "small-caps" { continue }
+                let p = split_outside(words[i], '/')
+                t.size = s.font_size(p[0], up.size)
+                if p.len() > 1 { t.line = s.read_line(p[1], t.size) }
+                let rest = ""
+                for k in i + 1..words.len() { rest.push(words[k]); rest.push(" ") }
+                t.face = face_of(rest)
+                break
+            }
+        },
+        .LineHeight => t.line = s.read_line(value, t.size),
+        .LetterSpacing => t.spacing = s.pixels(value, m) ?? 0.0,
+        .TextIndent => if s.len(value, m) is .Some(l) { t.indent = l },
+        .Width => if s.len(value, m) is .Some(l) { t.width = l },
+        .Height => if s.len(value, m) is .Some(l) { t.height = l },
+        .MinWidth => if s.len(value, m) is .Some(l) { t.min_width = l },
+        .MinHeight => if s.len(value, m) is .Some(l) { t.min_height = l },
+        .MaxWidth => if s.len(value, m) is .Some(l) { t.max_width = l },
+        .MaxHeight => if s.len(value, m) is .Some(l) { t.max_height = l },
+        .AspectRatio => {
+            let p = split_outside(low.replace("auto", ""), '/')
+            let a = or_zero(number_and_unit(p[0]).0)
+            let b = if p.len() > 1 { or_zero(number_and_unit(p[1]).0) } else { 1.0 }
+            t.aspect = if a > 0.0 && b > 0.0 { a / b } else { 0.0 }
+        },
+        .ObjectFit => t.fit = match low { "cover" => 1, "contain" | "scale-down" => 2, "none" => 0, _ => 3 },
+        .Margin => { let b = s.read_box(value, m, t.margin); t.margin = b },
+        .MarginTop => if s.len(value, m) is .Some(l) { t.margin[0] = l },
+        .MarginRight => if s.len(value, m) is .Some(l) { t.margin[1] = l },
+        .MarginBottom => if s.len(value, m) is .Some(l) { t.margin[2] = l },
+        .MarginLeft => if s.len(value, m) is .Some(l) { t.margin[3] = l },
+        .MarginInline => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.margin[3] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.margin[1] = l } },
+        .MarginBlock => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.margin[0] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.margin[2] = l } },
+        .Padding => { let b = s.read_box(value, m, t.padding); t.padding = b },
+        .PaddingTop => if s.len(value, m) is .Some(l) { t.padding[0] = l },
+        .PaddingRight => if s.len(value, m) is .Some(l) { t.padding[1] = l },
+        .PaddingBottom => if s.len(value, m) is .Some(l) { t.padding[2] = l },
+        .PaddingLeft => if s.len(value, m) is .Some(l) { t.padding[3] = l },
+        .PaddingInline => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.padding[3] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.padding[1] = l } },
+        .PaddingBlock => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.padding[0] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.padding[2] = l } },
+        .Inset => { let b = s.read_box(value, m, t.inset); t.inset = b },
+        .Top => if s.len(value, m) is .Some(l) { t.inset[0] = l },
+        .Right => if s.len(value, m) is .Some(l) { t.inset[1] = l },
+        .Bottom => if s.len(value, m) is .Some(l) { t.inset[2] = l },
+        .Left => if s.len(value, m) is .Some(l) { t.inset[3] = l },
+        .InsetInline => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.inset[3] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.inset[1] = l } },
+        .InsetBlock => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.inset[0] = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.inset[2] = l } },
+        .Border => s.read_border(mut t, value, [0, 1, 2, 3], m),
+        .BorderTop => s.read_border(mut t, value, [0], m),
+        .BorderRight => s.read_border(mut t, value, [1], m),
+        .BorderBottom => s.read_border(mut t, value, [2], m),
+        .BorderLeft => s.read_border(mut t, value, [3], m),
+        .BorderInline => s.read_border(mut t, value, [1, 3], m),
+        .BorderBlock => s.read_border(mut t, value, [0, 2], m),
+        .BorderWidth => { let w = split_outside(value, ' '); for k in 0..4u64 { if s.pixels(side_word(w, k), m) is .Some(n) { t.border[k] = n } } },
+        .BorderStyle => { let w = split_outside(low, ' '); for k in 0..4u64 { t.border_on[k] = is_line_style(side_word(w, k)) } },
+        .BorderColor => { let w = split_outside(value, ' '); for k in 0..4u64 { if read_color(side_word(w, k)) is .Some(c) { t.border_color[k] = c } } },
+        .BorderTopWidth => if s.pixels(value, m) is .Some(n) { t.border[0] = n },
+        .BorderRightWidth => if s.pixels(value, m) is .Some(n) { t.border[1] = n },
+        .BorderBottomWidth => if s.pixels(value, m) is .Some(n) { t.border[2] = n },
+        .BorderLeftWidth => if s.pixels(value, m) is .Some(n) { t.border[3] = n },
+        .BorderTopStyle => t.border_on[0] = is_line_style(low),
+        .BorderRightStyle => t.border_on[1] = is_line_style(low),
+        .BorderBottomStyle => t.border_on[2] = is_line_style(low),
+        .BorderLeftStyle => t.border_on[3] = is_line_style(low),
+        .BorderTopColor => if read_color(value) is .Some(c) { t.border_color[0] = c },
+        .BorderRightColor => if read_color(value) is .Some(c) { t.border_color[1] = c },
+        .BorderBottomColor => if read_color(value) is .Some(c) { t.border_color[2] = c },
+        .BorderLeftColor => if read_color(value) is .Some(c) { t.border_color[3] = c },
+        .BorderRadius => { let b = s.read_box(split_outside(value, '/')[0], m, t.radius); t.radius = b },
+        .RadiusTopLeft => if s.len(split_outside(value, ' ')[0], m) is .Some(l) { t.radius[0] = l },
+        .RadiusTopRight => if s.len(split_outside(value, ' ')[0], m) is .Some(l) { t.radius[1] = l },
+        .RadiusBottomRight => if s.len(split_outside(value, ' ')[0], m) is .Some(l) { t.radius[2] = l },
+        .RadiusBottomLeft => if s.len(split_outside(value, ' ')[0], m) is .Some(l) { t.radius[3] = l },
+        .BorderCollapse => t.collapse = low == "collapse",
+        .BorderSpacing => t.gap_cells = s.pixels(split_outside(value, ' ')[0], m) ?? 0.0,
+        .BoxShadow => {
+            t.shadow = Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, color: 0 }
+            // Of several, the largest shows most.
+            for one in split_outside(value, ',') {
+                if one.contains("inset") || low == "none" { continue }
+                let n: Vec<f32> = []
+                let color: u32 = 0xFF000000
+                for w in split_outside(one, ' ') { if read_color(w) is .Some(c) { color = if c == CURRENT { t.color } else { c } } else if s.pixels(w, m) is .Some(p) { n.push(p) } }
+                while n.len() < 4 { n.push(0.0) }
+                if color >> 24 > 0 && n[2] + n[3] >= t.shadow.blur + t.shadow.spread { t.shadow = Shadow { x: n[0], y: n[1], blur: n[2], spread: n[3], color } }
+            }
+        },
+        .Flex => {
+            let w = split_outside(low, ' ')
+            match low {
+                "none" => { t.grow = 0.0; t.shrink = 0.0; t.basis = .Auto },
+                "auto" => { t.grow = 1.0; t.shrink = 1.0; t.basis = .Auto },
+                _ => {
+                    t.grow = 1.0
+                    t.shrink = 1.0
+                    t.basis = .Px { v: 0.0 }
+                    let seen: u64 = 0
+                    for one in w {
+                        let (n, unit) = number_and_unit(one)
+                        if n == n && unit.is_empty() && seen < 2 { if seen == 0 { t.grow = n } else { t.shrink = n }; seen += 1 } else if s.len(one, m) is .Some(l) { t.basis = l }
+                    }
+                },
+            }
+        },
+        .FlexDirection => { t.column = low.starts_with("column"); t.reverse = low.ends_with("reverse") },
+        .FlexWrap => t.wrap = low.starts_with("wrap"),
+        .FlexFlow => { t.column = low.contains("column"); t.reverse = low.contains("-reverse"); t.wrap = low.contains("wrap") && !low.contains("nowrap") },
+        .FlexGrow => t.grow = or_zero(number_and_unit(low).0),
+        .FlexShrink => t.shrink = or_zero(number_and_unit(low).0),
+        .FlexBasis => if s.len(value, m) is .Some(l) { t.basis = l },
+        .Order => t.order = small_int(low),
+        .JustifyContent => t.justify = align_of(low),
+        .AlignItems => t.items = align_of(low),
+        .AlignContent => t.lines = align_of(low),
+        .AlignSelf => t.own = align_of(low),
+        .JustifyItems => t.justify_items = align_of(low),
+        .JustifySelf => t.justify_own = align_of(low),
+        .PlaceItems => { let w = split_outside(low, ' '); t.items = align_of(w[0]); t.justify_items = align_of(w[w.len() - 1]) },
+        .PlaceContent => { let w = split_outside(low, ' '); t.lines = align_of(w[0]); t.justify = align_of(w[w.len() - 1]) },
+        .PlaceSelf => { let w = split_outside(low, ' '); t.own = align_of(w[0]); t.justify_own = align_of(w[w.len() - 1]) },
+        .Gap => { let w = split_outside(value, ' '); if s.len(w[0], m) is .Some(l) { t.row_gap = l }; if s.len(w[w.len() - 1], m) is .Some(l) { t.column_gap = l } },
+        .RowGap => if s.len(value, m) is .Some(l) { t.row_gap = l },
+        .ColumnGap => if s.len(value, m) is .Some(l) { t.column_gap = l },
+        .GridColumns => t.columns = s.read_tracks(value, m),
+        .GridRows => t.rows = s.read_tracks(value, m),
+        .GridAutoRows => t.auto_rows = s.read_tracks(value, m),
+        .GridAutoColumns => t.auto_columns = s.read_tracks(value, m),
+        .GridAreas => t.areas = s.read_areas(value),
+        .GridTemplate => {
+            let p = split_outside(value, '/')
+            if value.contains("\"") || value.contains("'") { t.areas = s.read_areas(p[0]) }
+            let rows = ""
+            for w in split_outside(p[0], ' ') { if !w.starts_with("\"") && !w.starts_with("'") { rows.push(w); rows.push(" ") } }
+            t.rows = s.read_tracks(rows, m)
+            if p.len() > 1 { t.columns = s.read_tracks(p[1], m) }
+        },
+        .GridFlow => t.flow_columns = low.contains("column"),
+        .GridColumn => { let (a, b) = grid_span(value); t.cell[0] = a; t.cell[1] = b },
+        .GridRow => { let (a, b) = grid_span(value); t.cell[2] = a; t.cell[3] = b },
+        .GridColumnStart => t.cell[0] = grid_line(value),
+        .GridColumnEnd => t.cell[1] = grid_line(value),
+        .GridRowStart => t.cell[2] = grid_line(value),
+        .GridRowEnd => t.cell[3] = grid_line(value),
+        .GridArea => {
+            let p = split_outside(value, '/')
+            if p.len() == 1 && small_int(value) == 0 { t.area = s.text(value) } else {
+                t.cell[2] = grid_line(p[0])
+                if p.len() > 1 { t.cell[0] = grid_line(p[1]) }
+                if p.len() > 2 { t.cell[3] = grid_line(p[2]) }
+                if p.len() > 3 { t.cell[1] = grid_line(p[3]) }
+            }
+        },
+        .ZIndex => if low == "auto" { t.has_z = false; t.z = 0 } else { t.has_z = true; t.z = small_int(low) },
+        .Transform => {
+            t.shift_x = .Px { v: 0.0 }
+            t.shift_y = .Px { v: 0.0 }
+            for f in split_outside(value, ' ') {
+                let (name, inner) = call_of(f)
+                let p = split_outside(inner, ',')
+                match name {
+                    "translate" | "translate3d" => { if s.len(p[0], m) is .Some(l) { t.shift_x = l }; if p.len() > 1 { if s.len(p[1], m) is .Some(l) { t.shift_y = l } } },
+                    "translatex" => if s.len(p[0], m) is .Some(l) { t.shift_x = l },
+                    "translatey" => if s.len(p[0], m) is .Some(l) { t.shift_y = l },
+                    "scale" | "scalex" | "scaley" => if number_and_unit(p[0]).0 == 0.0 { t.visible = false },
+                    _ => {},
+                }
+            }
+        },
+        .Translate => { let p = split_outside(value, ' '); if s.len(p[0], m) is .Some(l) { if l != .None { t.shift_x = l } }; if p.len() > 1 { if s.len(p[1], m) is .Some(l) { t.shift_y = l } } },
+        .Content => t.content = if low == "none" || low == "normal" { 0 } else { s.text(value) },
+        .PointerEvents => t.no_pointer = low == "none",
+        .Cursor => t.cursor = match split_outside(low, ',')[split_outside(low, ',').len() - 1].trim() { "pointer" => 4, "text" => 9, "default" => 1, "help" => 3, "progress" => 5, "wait" => 6, "crosshair" => 8, "move" => 13, "not-allowed" | "no-drop" => 15, "grab" => 16, "grabbing" => 17, "col-resize" | "ew-resize" => 26, "row-resize" | "ns-resize" => 27, "zoom-in" => 33, "zoom-out" => 34, _ => 0 },
+        // Nothing moves here, so what an animation would fade in is simply there.
+        .Animation | .AnimationName => if low != "none" && t.opacity == 0.0 { t.opacity = 1.0 },
+        .Clip => if low.replace(" ", "").starts_with("rect(0") || low.starts_with("rect(1px") { t.visible = false },
+        .ClipPath => if low.starts_with("inset(50%") || low.starts_with("inset(100%") { t.visible = false },
+        .Fill => if low == "none" { t.fill = 0 } else if read_color(value) is .Some(c) { t.fill = if c == CURRENT { t.color } else { c } },
+        _ => {},
+    }
+}
+
+/// Copies a property from another style, for `inherit` and `initial`.
+priv fn Styles.take(s: Styles, mut t: Style, o: Style, prop: Prop) {
+    match prop {
+        .Color => t.color = o.color, .BackgroundColor => t.back = o.back, .Background => { t.back = o.back; t.paint = o.paint }, .BackgroundImage => t.paint = o.paint,
+        .Display => t.display = o.display, .Position => t.position = o.position, .Float => t.float = o.float, .Visibility => t.visible = o.visible, .Opacity => t.opacity = o.opacity,
+        .Overflow => { t.flow_x = o.flow_x; t.flow_y = o.flow_y }, .BoxSizing => t.border_box = o.border_box, .WhiteSpace => t.space = o.space, .TextAlign => t.text_align = o.text_align,
+        .TextTransform => t.casing = o.casing, .TextDecoration => { t.underline = o.underline; t.strike = o.strike }, .ListStyle => t.marker = o.marker, .VerticalAlign => t.vertical = o.vertical,
+        .Font => { t.size = o.size; t.face = o.face; t.bold = o.bold; t.italic = o.italic; t.line = o.line }, .FontFamily => t.face = o.face, .FontSize => t.size = o.size, .FontWeight => t.bold = o.bold, .FontStyle => t.italic = o.italic,
+        .LineHeight => t.line = o.line, .LetterSpacing => t.spacing = o.spacing, .Width => t.width = o.width, .Height => t.height = o.height, .MinWidth => t.min_width = o.min_width, .MinHeight => t.min_height = o.min_height,
+        .MaxWidth => t.max_width = o.max_width, .MaxHeight => t.max_height = o.max_height, .Margin => t.margin = o.margin, .Padding => t.padding = o.padding, .Border => { t.border = o.border; t.border_on = o.border_on; t.border_color = o.border_color },
+        .BorderColor => t.border_color = o.border_color, .BorderRadius => t.radius = o.radius, .BoxShadow => t.shadow = o.shadow, .AlignItems => t.items = o.items, .JustifyContent => t.justify = o.justify, .Fill => t.fill = o.fill,
+        .ZIndex => { t.z = o.z; t.has_z = o.has_z }, .Transform => { t.shift_x = o.shift_x; t.shift_y = o.shift_y }, .Flex => { t.grow = o.grow; t.shrink = o.shrink; t.basis = o.basis }, .Content => t.content = 0,
+        .All => { let keep = t.vars; let display = o.display; t = o; t.vars = keep; t.display = display },
+        _ => {},
+    }
+    let _ = s
+}
+
+// ---- variables ----
+
+pub fn Styles.variable(s: Styles, sheet: Sheet, set: u32, name: u32) -> Option<str> {
+    let at = set
+    while at != 0 {
+        for (n, v) in s.sets[at.to_u64() - 1].items { if n == name { return .Some(v.clone()) } }
+        at = s.sets[at.to_u64() - 1].above
+    }
+    sheet.defaults.lookup(name)
+}
+
+/// `value` with each `var()` replaced, or nothing if one isn't set and has no fallback.
+priv fn Styles.filled(s: Styles, sheet: Sheet, set: u32, value: str, depth: u64) -> Option<str> {
+    let at = value.find("var(") catch { NotFound { .. } => return .Some(value.clone()) }
+    if depth > 16 || value.len() > 20_000 { return .None }
+    let end = skip_one(value, at + 3)
+    let inner = value[at + 4..std.num.max(end, at + 5) - 1].clone()
+    let cut = inner.find(",") ?? inner.len()
+    let name = inner[0..cut].trim()
+    let found: Option<str> = .None
+    if sheet.numbers.lookup(name) is .Some(n) {
+        if s.variable(sheet, set, n) is .Some(v) { found = s.filled(sheet, set, v, depth + 1) }
+        if found is .Some(v) { if v.trim() == "initial" { found = .None } }
+    }
+    if found is .None {
+        if cut == inner.len() { return .None }
+        found = s.filled(sheet, set, inner[cut + 1..inner.len()].clone(), depth + 1)
+    }
+    let .Some(v) = found else { return .None }
+    let .Some(rest) = s.filled(sheet, set, value[end..value.len()].clone(), depth) else { return .None }
+    .Some("${value[0..at]}$v$rest")
+}
+
+// ---- the cascade ----
+
+/// What an element starts with: the text properties of its parent, and defaults.
+priv fn inherited(up: Style) -> Style {
+    Style {
+        visible: up.visible, space: up.space, text_align: up.text_align, casing: up.casing, underline: up.underline, strike: up.strike, break_words: up.break_words, break_all: up.break_all, marker: up.marker, face: up.face, bold: up.bold,
+        italic: up.italic, size: up.size, line: up.line, spacing: up.spacing, indent: up.indent, color: up.color, collapse: up.collapse, gap_cells: up.gap_cells, no_pointer: up.no_pointer, cursor: up.cursor, fill: up.fill, vars: up.vars,
+    }
+}
+
+/// Whether the rule stands where it can reach a node in the shadow `tree`, or on the page if that is 0.
+priv fn reaches(d: Dom, rule: Rule, n: u32, tree: u32, trees: Vec<u32>) -> bool {
+    if rule.rank >> 54 == 0 { return true }
+    if rule.scope == 0 { return tree == 0 && rule.aim == 0 }
+    let from = match rule.aim {
+        0 => tree,
+        1 => d.shadows.lookup(n) ?? 0,
+        _ => { let slot = d.over(n); if d.is(slot, "slot") && slot != d.parent(n) { trees[slot.to_u64()] } else { 0 } },
+    }
+    if from == 0 { return false }
+    if d.scopes.get_view(from) is .Some(all) { for s in all { if s == rule.scope { return true } } }
+    false
+}
+
+priv fn try_rules(d: Dom, sheet: Sheet, k: Keys, n: u32, list: [u32], trees: Vec<u32>, mut out: [Vec<u32>; 3]) {
+    let shady = !trees.is_empty()
+    for r in list {
+        let rule = sheet.rules[r.to_u64()]
+        if shady { if !reaches(d, rule, n, trees[n.to_u64()], trees) { continue } }
+        if fits(d, sheet, k, n, rule.from, rule.to) { out[rule.pseudo.to_u64()].push(r) }
+    }
+}
+
+/// Which rules are for the node, the weakest first, for itself or a pseudo-element of it.
+priv fn matching(d: Dom, sheet: Sheet, k: Keys, n: u32, trees: Vec<u32>, mut out: [Vec<u32>; 3]) {
+    for p in 0..3u64 { out[p].clear() }
+    let at = n.to_u64()
+    try_rules(d, sheet, k, n, sheet.others.view_of(), trees, mut out)
+    if k.tags[at] != 0 { if sheet.by_tag.get_view(k.tags[at]) is .Some(l) { try_rules(d, sheet, k, n, l.view_of(), trees, mut out) } }
+    if k.ids[at] != 0 { if sheet.by_id.get_view(k.ids[at]) is .Some(l) { try_rules(d, sheet, k, n, l.view_of(), trees, mut out) } }
+    for c in k.starts[at].to_u64()..k.starts[at + 1].to_u64() { if sheet.by_class.get_view(k.classes[c]) is .Some(l) { try_rules(d, sheet, k, n, l.view_of(), trees, mut out) } }
+    for c in k.attr_starts[at].to_u64()..k.attr_starts[at + 1].to_u64() { if sheet.by_attr.get_view(k.attrs[c]) is .Some(l) { try_rules(d, sheet, k, n, l.view_of(), trees, mut out) } }
+    for p in 0..3u64 { if out[p].len() > 1 { out[p].sort_by({ (a: u32, b: u32) -> Ordering => sheet.rules[a.to_u64()].rank.cmp(sheet.rules[b.to_u64()].rank) }) } }
+}
+
+/// The declarations that old attributes stand for, such as `width` and `bgcolor`.
+priv fn from_attributes(d: Dom, mut sheet: Sheet, n: u32, mut out: Vec<Decl>) {
+    let name = d.nodes[n.to_u64()].text
+    let old = match name { "table" | "td" | "th" | "tr" | "img" | "body" | "font" | "video" | "canvas" | "iframe" | "hr" | "div" | "p" | "center" | "h1" | "h2" | "h3" | "svg" | "col" | "tbody" => true, _ => false }
+    if !old { return }
+    let css = ""
+    for a in d.nodes[n.to_u64()].attrs {
+        let v = a.value.trim()
+        let size = if v.ends_with("%") || v.ends_with("em") || v.ends_with("px") { v.clone() } else { "${v}px" }
+        match a.name {
+            "width" => if !v.is_empty() && name != "font" { css.push("width:$size;") },
+            "height" => if !v.is_empty() && name != "font" { css.push("height:$size;") },
+            "bgcolor" => css.push("background-color:$v;"),
+            "color" => if name == "font" { css.push("color:$v;") },
+            "align" => if name == "table" { if v == "center" { css.push("margin-left:auto;margin-right:auto;") } } else if name == "img" { css.push("float:$v;") } else { css.push("text-align:$v;") },
+            "valign" => css.push("vertical-align:$v;"),
+            "border" => if name == "table" && v != "0" { css.push("border:${v}px solid #888;") },
+            "cellspacing" => css.push("border-spacing:${v}px;"),
+            "nowrap" => css.push("white-space:nowrap;"),
+            _ => {},
+        }
+    }
+    if name == "td" || name == "th" {
+        // The table says how much room its cells have.
+        let t = d.parent(n)
+        while t != 0 && !d.is(t, "table") { t = d.parent(t) }
+        if t != 0 { if d.attr(t, "cellpadding") is .Some(v) { css.push("padding:${v}px;") } }
+    }
+    if !css.is_empty() { sheet.read_decls(css, mut out) }
+}
+
+/// Works out one style. `rules` are in order, `extra` come from attributes and `inline` from `style`.
+priv fn Styles.compute(mut s: Styles, sheet: Sheet, up: Style, rules: [u32], extra: [Decl], inline: [Decl]) -> Style {
+    // All declarations in the order in which they count: the rule list, and where the attributes go.
+    let t = inherited(up)
+    let vars: Vec<(u32, str)> = []
+    for pass in 0..2u64 {
+        let important = pass == 1
+        for r in rules {
+            let rule = sheet.rules[r.to_u64()]
+            for i in rule.decls.to_u64()..rule.decls_end.to_u64() { if sheet.decls[i].prop == .Var && sheet.decls[i].important == important { set_var(mut vars, sheet.decls[i]) } }
+        }
+        for i in 0..inline.len() { if inline[i].prop == .Var && inline[i].important == important { set_var(mut vars, inline[i]) } }
+    }
+    if !vars.is_empty() {
+        // Most often every element sets the same ones to the same values.
+        let fresh = false
+        for (n, v) in vars { if s.variable(sheet, up.vars, n) is .Some(old) { if old != v { fresh = true; break } } else { fresh = true; break } }
+        if fresh {
+            // One that names itself would go round in circles; it means the parent's.
+            for i in 0..vars.len() { if vars[i].1.contains("var(${sheet.names[vars[i].0.to_u64()]})") { if s.filled(sheet, up.vars, vars[i].1, 0) is .Some(v) { vars[i].1 = v } } }
+            s.sets.push(VarSet { above: up.vars, items: move vars })
+            t.vars = s.sets.len().to_u32()
+        }
+    }
+    // The size of the font goes first, because other lengths are measured by it.
+    for pass in 0..4u64 {
+        let fonts = pass < 2
+        let important = pass % 2 == 1
+        let extra_done = important
+        for r in rules {
+            let rule = sheet.rules[r.to_u64()]
+            if !extra_done && rule.rank >> 54 != 0 { extra_done = true; for i in 0..extra.len() { s.apply_one(sheet, mut t, up, extra[i], fonts) } }
+            for i in rule.decls.to_u64()..rule.decls_end.to_u64() { if sheet.decls[i].important == important { s.apply_one(sheet, mut t, up, sheet.decls[i], fonts) } }
+        }
+        if !extra_done { for i in 0..extra.len() { s.apply_one(sheet, mut t, up, extra[i], fonts) } }
+        for i in 0..inline.len() { if inline[i].important == important { s.apply_one(sheet, mut t, up, inline[i], fonts) } }
+    }
+    if t.position == .Absolute || t.position == .Fixed || t.float != 0 {
+        t.display = match t.display { .Inline | .InlineBlock => .Block, .InlineFlex => .Flex, .InlineGrid => .Grid, .InlineTable => .Table, o => o }
+        if t.position != .Relative && t.position != .Static && t.position != .Sticky { t.float = 0 }
+    }
+    if t.in_letters {
+        // Letters take one colour, the middle of what would show through them.
+        if t.color >> 24 < 128 {
+            if t.paint != 0 && !s.paints[t.paint.to_u64() - 1].stops.is_empty() { t.color = middle(s.paints[t.paint.to_u64() - 1].stops) } else if t.back >> 24 != 0 && t.back != CURRENT { t.color = t.back } else { t.color = up.color }
+        }
+        t.back = 0
+        t.paint = 0
+    }
+    // The height of a cell is only the least that it has.
+    if t.display == .Cell && t.height != .Auto && t.min_height == .Auto { if t.height is .Px { .. } { t.min_height = t.height }; t.height = .Auto }
+    // Something that scrolls one way can't show what sticks out the other way.
+    if t.flow_x != .Visible && t.flow_y == .Visible { t.flow_y = if t.flow_x == .Hidden { .Visible } else { .Scroll } }
+    if t.flow_y != .Visible && t.flow_x == .Visible { t.flow_x = .Hidden }
+    t
+}
+
+/// The average of a gradient's colours.
+priv fn middle(stops: Vec<(f32, u32)>) -> u32 {
+    let sums: [u32; 3] = [0, 0, 0]
+    let n: u32 = 0
+    for (_, c) in stops { if c >> 24 >= 64 { n += 1; for k in 0..3u32 { sums[k.to_u64()] += c >> (k * 8) & 255 } } }
+    if n == 0 { return 0 }
+    0xFF000000 | sums[2] / n << 16 | sums[1] / n << 8 | sums[0] / n
+}
+
+priv fn set_var(mut vars: Vec<(u32, str)>, d: Decl) {
+    for i in 0..vars.len() { if vars[i].0 == d.name { vars[i].1 = d.value.clone(); return } }
+    vars.push((d.name, d.value.clone()))
+}
+
+priv fn Styles.apply_one(mut s: Styles, sheet: Sheet, mut t: Style, up: Style, d: Decl, fonts: bool) {
+    if d.prop == .Var || (d.prop == .FontSize || d.prop == .Font) != fonts { return }
+    if d.value.contains("var(") {
+        if s.filled(sheet, t.vars, d.value, 0) is .Some(v) { s.apply(mut t, up, d.prop, v.trim()) } else { let plain = Style {}; let from = if d.prop == .Color { up } else { plain }; s.take(mut t, from, d.prop) }
+    } else { s.apply(mut t, up, d.prop, d.value) }
+}
+
+priv fn stir(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9E3779B97F4A7C15)
+    x ^ x >> 29
+}
+
+pub fn Styles.keep(mut s: Styles, t: Style) -> u32 {
+    s.list.push(t)
+    (s.list.len() - 1).to_u32()
+}
+
+/// Works out the styles of the whole page.
+pub fn style_page(d: Dom, mut sheet: Sheet) -> Styles {
+    let s = Styles { width: sheet.width, height: sheet.height }
+    // Number 0 means none, and 1 is the document's.
+    let _ = s.keep(Style { display: .None })
+    let _ = s.keep(Style { display: .Block })
+    s.of = Vec.filled<u32>(d.nodes.len(), 0)
+    s.of[ROOT.to_u64()] = 1
+    let keys = Keys.of(d, sheet)
+    let found: [Vec<u32>; 3] = [[], [], []]
+    let extra: Vec<Decl> = []
+    let inline: Vec<Decl> = []
+    // The shadow that each node lies in, if there are any.
+    let trees: Vec<u32> = if d.hosts.is_empty() { [] } else { Vec.filled<u32>(d.nodes.len(), 0) }
+    let n = d.after_shown(ROOT, false)
+    while n != 0 {
+        let parent = s.of[d.over(n).to_u64()]
+        if !trees.is_empty() {
+            let p = d.parent(n)
+            trees[n.to_u64()] = if d.hosts.contains(p) { p } else { trees[p.to_u64()] }
+        }
+        if !d.is_element(n) {
+            s.of[n.to_u64()] = parent
+            n = d.after_shown(n, false)
+            continue
+        }
+        matching(d, sheet, keys, n, trees, mut found)
+        extra.clear()
+        inline.clear()
+        from_attributes(d, mut sheet, n, mut extra)
+        if d.attr(n, "style") is .Some(text) { let t = text.to_owned(); sheet.read_decls(t, mut inline) }
+        let up = s.list[parent.to_u64()]
+        let own = !extra.is_empty() || !inline.is_empty()
+        let key = stir(7, parent.to_u64())
+        for r in found[0] { key = stir(key, r.to_u64()) }
+        let style = 0u32
+        if !own { style = s.known.lookup(key) ?? 0 }
+        if style == 0 {
+            let t = s.compute(sheet, up, found[0].view_of(), extra.view_of(), inline.view_of())
+            style = s.keep(t)
+            if !own { s.known.insert(key, style) }
+        }
+        s.of[n.to_u64()] = style
+        if d.parent(n) == ROOT { s.root_size = s.list[style.to_u64()].size }
+        if s.list[style.to_u64()].display == .None {
+            n = d.after_shown(n, true)
+            continue
+        }
+        for p in 1..3u64 {
+            if found[p].is_empty() { continue }
+            let up_here = s.list[style.to_u64()]
+            let t = s.compute(sheet, up_here, found[p].view_of(), [], [])
+            if t.content == 0 || t.display == .None { continue }
+            let at = s.keep(t)
+            if p == 1 { s.before.insert(n, at) } else { s.after.insert(n, at) }
+        }
+        n = d.after_shown(n, false)
+    }
+    s.known = Map.new<u64, u32>()
+    s
+}
