@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang, fonts and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 python3 openssl binutils fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL -o blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tgz" | sha256sum -c
+          mkdir -p "$HOME/.blood/toolchains/v0.0.26"
+          tar -xzf blood.tgz -C "$HOME/.blood/toolchains/v0.0.26"
+          echo "$HOME/.blood/toolchains/v0.0.26" >> "$GITHUB_PATH"
+
+      - name: Build
+        env:
+          BLOOD_CC: /usr/bin/clang-19
+        run: blood build -o capillary
+
+      - name: Unit tests
+        env:
+          BLOOD_CC: /usr/bin/clang-19
+        run: blood test
+
+      - name: Program tests
+        env:
+          CAPILLARY: ${{ github.workspace }}/capillary
+        run: |
+          python3 tests/e2e.py
+          python3 tests/window.py
+          python3 tests/guard.py
+          python3 tests/cookies.py
+
+      - name: Package
+        run: |
+          install -m 755 capillary capillary-linux-x86_64
+          sha256sum capillary-linux-x86_64 > SHA256SUMS
+          objdump -T capillary-linux-x86_64 | grep -o 'GLIBC_2[0-9.]*' | sort -Vu | tail -1
+          if strings capillary-linux-x86_64 | grep -E '/home/' | grep -v '/home/runner/'; then
+            echo "the program contains a home folder path"
+            exit 1
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" capillary-linux-x86_64 SHA256SUMS \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Linux x86-64 program. Needs glibc 2.38 or newer, and the fonts named in the README. Check the file with SHA256SUMS."

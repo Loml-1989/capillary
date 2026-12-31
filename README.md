@@ -1,5 +1,7 @@
 # Capillary
 
+[![Tests](https://github.com/Loml-1989/capillary/actions/workflows/ci.yml/badge.svg)](https://github.com/Loml-1989/capillary/actions/workflows/ci.yml)
+
 A very small browser for AI agents, with an engine of its own, written in [Blood](https://github.com/anomalyco/blood). One 11 MB program for Linux; no Chromium, no Firefox, no WebKit.
 
 It reads pages as text and numbers everything that can be clicked or filled:
@@ -18,9 +20,16 @@ Simple pages are read without scripts, in about 12 MB. When a page needs JavaScr
 
 The engine is Blood, apart from JavaScript itself: that is [QuickJS](https://github.com/quickjs-ng/quickjs), in C, in `vendor`. What pages expect of a browser is in `vendor/prelude.js`.
 
+## Download
+
+Each [release](https://github.com/Loml-1989/capillary/releases) has a Linux program for x86-64, `capillary-linux-x86_64`, and a `SHA256SUMS` file to check it. It needs glibc 2.38 or newer, as on Ubuntu 24.04. Make it executable:
+
+    chmod +x capillary-linux-x86_64
+    ./capillary-linux-x86_64 --version
+
 ## Use it
 
-You need Linux, clang 19 or newer and [Blood](https://github.com/anomalyco/blood); it fetches the version this project wants (0.0.26). The window needs a Wayland desktop. Everything else works without one.
+You need Linux, clang 19 or newer and [Blood](https://github.com/anomalyco/blood); it fetches the version this project wants (0.0.26). The window needs a Wayland desktop. Everything else works without one. To draw pages it uses the fonts on the system: Liberation, Noto or DejaVu, and for Chinese, Japanese, Korean and emoji, Noto CJK and Noto Color Emoji.
 
     git clone https://github.com/Loml-1989/capillary
     cd capillary
@@ -113,6 +122,8 @@ Drag to select; two clicks take a word, three a paragraph. A page can only put s
     python3 tests/window.py       # the engine, without showing its window
     python3 tests/guard.py        # that the engine can't reach the local network; needs internet
     python3 tests/cookies.py      # which cookies are sent, with made-up browsers; needs openssl
+
+GitHub runs the same tests on each push.
 
 ## Licence
 
